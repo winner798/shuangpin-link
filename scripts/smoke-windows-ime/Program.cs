@@ -379,7 +379,9 @@ internal static class Program
         await WaitFor(() => editor.Text == "甲你好 乙" && !CandidateWindowVisible(), "Space selected a passive suggestion.");
 
         await OpenSuggestions();
-        Point mouse = editor.PointToScreen(new Point(editor.Width - 10, editor.Height - 10));
+        Point mouse = new(window.Bounds.Right + 10, window.Bounds.Bottom + 10);
+        var screen = Screen.FromControl(window).Bounds;
+        if (!screen.Contains(mouse)) mouse = new Point(screen.Left + 2, screen.Top + 2);
         Cursor.Position = Cursor.Position == mouse ? new Point(mouse.X - 7, mouse.Y) : mouse;
         await WaitFor(() => editor.Text == committed && editor.SelectionStart == 3 && !CandidateWindowVisible(),
             "Moving the mouse kept idle suggestions open.");

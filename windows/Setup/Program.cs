@@ -64,7 +64,8 @@ static class Setup
             string? migrationNotice = Install(zip, stage);
             complete = true;
             if (!quiet)
-                MessageBox.Show("安装完成。按 Win + 空格选择「双拼互联」。打字时按 Ctrl + ` 切换微软双拼和普通拼音。" + migrationNotice, Title,
+                MessageBox.Show("安装完成。按 Win + 空格选择「双拼互联」。打字时按 Ctrl + ` 切换微软双拼和普通拼音。"
+                    + "\n\n升级后，请关闭并重新打开正在打字的应用，让它加载新版输入组件。" + migrationNotice, Title,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             return 0;
         }

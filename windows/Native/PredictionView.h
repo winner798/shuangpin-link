@@ -28,20 +28,31 @@ void WeaselTSF::_StartLinkPrediction(TfEditCookie ec) {
     _linkPredictionAnchor->SetGravity(ec, TF_GRAVITY_BACKWARD, TF_GRAVITY_BACKWARD);
   }
   _StartUI();
+  // Keep the pointer watcher on the TSF thread, even when the editor belongs
+  // to another thread or offers no native focus window to subclass.
+  if (GetCursorPos(&_linkPredictionCursor)) {
+    _linkPredictionWatcher = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0,
+                                             HWND_MESSAGE, nullptr, nullptr, nullptr);
+    if (_linkPredictionWatcher && SetWindowSubclass(_linkPredictionWatcher, _LinkPointerMessage,
+                                                    1, reinterpret_cast<DWORD_PTR>(this)))
+      _linkPredictionTimer = SetTimer(_linkPredictionWatcher, 1, 40, nullptr);
+  }
   HWND editor = GetFocus();
   if (editor && GetWindowThreadProcessId(editor, nullptr) == GetCurrentThreadId() &&
-      SetWindowSubclass(editor, _LinkEditorMessage, reinterpret_cast<UINT_PTR>(this), 0)) {
+      SetWindowSubclass(editor, _LinkEditorMessage, reinterpret_cast<UINT_PTR>(this), 0))
     _linkPredictionWindow = editor;
-    if (GetCursorPos(&_linkPredictionCursor))
-      _linkPredictionTimer = SetTimer(editor, reinterpret_cast<UINT_PTR>(this), 40, nullptr);
-  }
 }
 
 void WeaselTSF::_EndLinkPrediction(bool notifyEngine) {
   if (!_linkPredictionContext) return;
-  if (_linkPredictionWindow) {
-    if (_linkPredictionTimer) KillTimer(_linkPredictionWindow, _linkPredictionTimer);
+  if (_linkPredictionWatcher) {
+    if (_linkPredictionTimer) KillTimer(_linkPredictionWatcher, _linkPredictionTimer);
     _linkPredictionTimer = 0;
+    RemoveWindowSubclass(_linkPredictionWatcher, _LinkPointerMessage, 1);
+    DestroyWindow(_linkPredictionWatcher);
+    _linkPredictionWatcher = nullptr;
+  }
+  if (_linkPredictionWindow) {
     RemoveWindowSubclass(_linkPredictionWindow, _LinkEditorMessage, reinterpret_cast<UINT_PTR>(this));
     _linkPredictionWindow = nullptr;
   }
@@ -67,17 +78,28 @@ void WeaselTSF::_CheckPredictionCaret(ITfContext* context, TfEditCookie ec) {
   if (moved) _EndLinkPrediction(true);
 }
 
-LRESULT CALLBACK WeaselTSF::_LinkEditorMessage(HWND window, UINT message, WPARAM wParam,
-                                               LPARAM lParam, UINT_PTR id, DWORD_PTR) {
-  auto* prediction = reinterpret_cast<WeaselTSF*>(id);
-  if (message == WM_TIMER && wParam == prediction->_linkPredictionTimer && wParam != 0) {
-    com_ptr<WeaselTSF> service(prediction);
+LRESULT CALLBACK WeaselTSF::_LinkPointerMessage(HWND window, UINT message, WPARAM wParam,
+                                                LPARAM lParam, UINT_PTR, DWORD_PTR owner) {
+  if (message == WM_TIMER) {
+    com_ptr<WeaselTSF> service(reinterpret_cast<WeaselTSF*>(owner));
     POINT cursor{};
-    if (GetCursorPos(&cursor) && (cursor.x != service->_linkPredictionCursor.x || cursor.y != service->_linkPredictionCursor.y)) {
+    if (wParam == service->_linkPredictionTimer && GetCursorPos(&cursor) &&
+        (cursor.x != service->_linkPredictionCursor.x || cursor.y != service->_linkPredictionCursor.y)) {
       service->_linkDismissBeforeTyping = true;
       service->_EndLinkPrediction(false);
+      service->_status.composing = false;
     }
     return 0;
+  }
+  return DefSubclassProc(window, message, wParam, lParam);
+}
+
+LRESULT CALLBACK WeaselTSF::_LinkEditorMessage(HWND window, UINT message, WPARAM wParam,
+                                               LPARAM lParam, UINT_PTR id, DWORD_PTR) {
+  if (message == WM_KEYDOWN && wParam == VK_RETURN) {
+    com_ptr<WeaselTSF> service(reinterpret_cast<WeaselTSF*>(id));
+    BOOL eaten = FALSE;
+    service->_PassEditorShortcut(wParam, &eaten);
   }
   // This is the focused editor HWND only. An explicit click on a candidate is
   // delivered to the separate TSF popup. Always continue the editor's message.

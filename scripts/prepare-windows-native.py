@@ -138,8 +138,10 @@ def add_passive_predictions(source, native):
   com_ptr<ITfContext> _linkPredictionContext;
   com_ptr<ITfRange> _linkPredictionAnchor;
   HWND _linkPredictionWindow = nullptr;
+  HWND _linkPredictionWatcher = nullptr;
   POINT _linkPredictionCursor{};
   UINT_PTR _linkPredictionTimer = 0;
+  static LRESULT CALLBACK _LinkPointerMessage(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
   void _StartLinkPrediction(TfEditCookie ec);
   void _EndLinkPrediction(bool notifyEngine);
   void _CheckPredictionCaret(ITfContext* context, TfEditCookie ec);
@@ -158,7 +160,10 @@ def add_passive_predictions(source, native):
         _EndComposition(_pEditSessionContext, false);
       }''')
     replace(edit, '    if (_status.composing && !_IsComposing()) {',
-            '    if (config.post_commit_prediction) {\n      _StartLinkPrediction(ec);\n'
+            '    if (config.post_commit_prediction) {\n'
+            '      if (_linkDismissBeforeTyping) {\n'
+            '        _status.composing = false;\n        _HideUI();\n        return TRUE;\n      }\n'
+            '      _StartLinkPrediction(ec);\n'
             '    } else if (_status.composing && !_IsComposing()) {')
     replace(edit, '    if (_IsComposing() && config.inline_preedit)', '    if (!config.post_commit_prediction && _IsComposing() && config.inline_preedit)')
     replace(tsf / 'TextEditSink.cpp', '      fSelectionChanged) {',
@@ -181,12 +186,17 @@ def bypass_editor_shortcuts(source):
   bool _PassEditorShortcut(WPARAM key, BOOL* eaten);''')
     replace(events, 'static weasel::KeyEvent prevKeyEvent;', '''bool WeaselTSF::_PassEditorShortcut(WPARAM key, BOOL* eaten) {
   if (_IsComposing()) return false;
-  if (key != VK_CONTROL && key != VK_LCONTROL && key != VK_RCONTROL &&
+  const bool enter = key == VK_RETURN && !(GetKeyState(VK_CONTROL) & 0x8000) &&
+      !(GetKeyState(VK_MENU) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000) &&
+      !((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000);
+  if (enter && (_fTestKeyDownPending || _fTestKeyUpPending)) return false;
+  if (!enter && key != VK_CONTROL && key != VK_LCONTROL && key != VK_RCONTROL &&
       (!(GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000) ||
        (key != 'X' && key != 'C' && key != 'V' && key != 'A' && key != 'Z' && key != 'Y')))
     return false;
-  if (_linkPredictionContext && key != VK_CONTROL && key != VK_LCONTROL && key != VK_RCONTROL) {
+  if (enter || (_linkPredictionContext && key != VK_CONTROL && key != VK_LCONTROL && key != VK_RCONTROL)) {
     _EndLinkPrediction(false);
+    _status.composing = false;
     _linkDismissBeforeTyping = true;
   }
   _fTestKeyDownPending = _fTestKeyUpPending = FALSE;
