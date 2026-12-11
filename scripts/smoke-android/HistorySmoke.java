@@ -89,7 +89,8 @@ public class HistorySmoke extends Instrumentation {
             keyboard(true);
             AccessibilityNodeInfo preview = awaitText("Pearl clipboard sample");
             if (!preview.getText().toString().endsWith("…")) throw new AssertionError("Expected a shortened preview");
-            tap(preview);
+            SystemClock.sleep(250); // Wait for the IME insets and copy confirmation to settle.
+            tap(awaitText("Pearl clipboard sample"));
             waitForEditor("左" + SAMPLE + "右");
             copy(MARKED, true);
             awaitText(MARKED);

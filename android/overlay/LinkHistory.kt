@@ -119,6 +119,10 @@ internal class LinkHistory(
         mutableView.value = mutableView.value.copy(preview = null)
     }
 
+    fun clearPreviewForNewClip(time: Long) {
+        if (time != previewTime) hidePreview()
+    }
+
     fun canPastePreview(item: HistoryItem): Boolean =
         enabled && previewTime == item.time && view.value.preview == item
 

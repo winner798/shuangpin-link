@@ -133,7 +133,7 @@ internal class LinkClipboard(
             active.localChange++
             active.pending = null
         }
-        history.hidePreview()
+        history.clearPreviewForNewClip(description.timestamp)
         if (clip == null) return
         if (currentOnly && !history.canImport(description.timestamp)) return
         val parts = StringBuilder()
