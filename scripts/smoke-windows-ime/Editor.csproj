@@ -15,5 +15,7 @@
     <Compile Include="../../windows/Link/ImageFormats.cs" Link="ImageFormats.cs" />
     <Compile Include="../../windows/Link/ImageWire.cs" Link="ImageWire.cs" />
     <Compile Include="../../windows/Link/Relay.cs" Link="Relay.cs" />
+    <Compile Include="../../windows/Link/WindowsUpdate.cs" Link="WindowsUpdate.cs" />
+    <EmbeddedResource Include="../../updates/version.json" LogicalName="ShuangpinLink.UpdateVersion.json" />
   </ItemGroup>
 </Project>

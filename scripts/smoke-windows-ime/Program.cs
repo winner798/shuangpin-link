@@ -25,6 +25,11 @@ internal static class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (args is ["--check-update-download"])
+        {
+            UpdateDownloadFixture.Run().GetAwaiter().GetResult();
+            return 0;
+        }
         if (args is ["--seed-image-pair", var pairing]) return ImageNetworkFixture.Seed(pairing);
         if (args is ["--image-roundtrip", var pair]) return ImageNetworkFixture.Run(pair);
         if (args is ["--check-history", var folder])
@@ -36,6 +41,7 @@ internal static class Program
             return LegacyTipFixture(seed: args[0] == "--seed-legacy-tip");
         if (args.Length != 2)
             throw new ArgumentException("Usage: Editor <screenshot-directory> <installed-TSF-DLL>");
+        UpdateDownloadFixture.Run().GetAwaiter().GetResult();
 
         // Enable the installed service's mode-only trace in this test process.
         Environment.SetEnvironmentVariable("SHUANGPIN_LINK_INPUT_TEST_TRACE", "1");

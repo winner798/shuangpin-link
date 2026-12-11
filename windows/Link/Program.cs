@@ -266,6 +266,7 @@ internal sealed partial class LinkWindow : Form
         cancelUpdate.Visible = true;
         string? installer = null;
         bool launched = false;
+        bool downloading = false;
         try
         {
             updateStatus.Text = "正在检查更新…";
@@ -281,8 +282,18 @@ internal sealed partial class LinkWindow : Form
             if (MessageBox.Show(this, $"可更新至 {version}，安装包约 {release.Size / (1024d * 1024):0.#} MB。现在下载？",
                     Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 
-            updateStatus.Text = $"正在下载并校验 {version}…";
-            installer = await WindowsUpdate.Download(release, request.Token);
+            downloading = true;
+            updateStatus.Text = $"正在连接 GitHub，准备下载 {version}…";
+            var progress = new Progress<UpdateDownloadProgress>(value =>
+            {
+                if (updateRequest != request || request.IsCancellationRequested || IsDisposed) return;
+                string amount = $"{100d * value.Received / release.Size:0}%（{value.Received / 1048576d:0.0} / {release.Size / 1048576d:0.0} MiB）";
+                updateStatus.Text = value.Verifying ? "下载完成，正在校验安装包…"
+                    : value.Retrying ? $"下载暂时中断，正在重连。已下载 {amount}"
+                    : $"正在下载 {version} · {amount}";
+            });
+            installer = await WindowsUpdate.Download(release, request.Token, progress);
+            downloading = false;
             request.Token.ThrowIfCancellationRequested();
             updateStatus.Text = "安装包校验通过。";
             if (MessageBox.Show(this, $"现在安装 {version}？安装时双拼互联会暂时退出。",
@@ -301,7 +312,7 @@ internal sealed partial class LinkWindow : Form
         catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
         { updateStatus.Text = "暂时没有可用的更新包。"; }
         catch (HttpRequestException)
-        { updateStatus.Text = "无法连接更新服务，请检查网络后重试。"; }
+        { updateStatus.Text = downloading ? "GitHub 安装包传输失败。再次点「检查更新」可继续下载。" : "暂时无法获取 GitHub 更新信息，请重试。"; }
         catch (Exception error) when (error is InvalidDataException or JsonException or CryptographicException or FormatException)
         { updateStatus.Text = "更新信息或安装包校验失败。"; }
         catch (OperationCanceledException)
