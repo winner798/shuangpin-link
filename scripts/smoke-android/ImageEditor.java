@@ -16,6 +16,16 @@ import java.util.Arrays;
 
 /** An actual rich-content target. Runs only in the disposable test editor. */
 public class ImageEditor extends Activity {
+    private EditText imageInput;
+
+    @Override public void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent.getBooleanExtra("paste", false) && imageInput != null) {
+            imageInput.requestFocus();
+            getSystemService(InputMethodManager.class).showSoftInput(imageInput, InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         LinearLayout root = new LinearLayout(this);
@@ -69,6 +79,7 @@ public class ImageEditor extends Activity {
             return;
         }
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        imageInput = input;
         input.requestFocus();
         input.post(new Runnable() {
             final long end = SystemClock.uptimeMillis() + 35000;
@@ -84,7 +95,6 @@ public class ImageEditor extends Activity {
                     markSensitive(clip);
                     getSystemService(ClipboardManager.class).setPrimaryClip(clip);
                     result.setText("Synthetic image copied");
-                    input.postDelayed(() -> manager.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT), 1800);
                     return;
                 }
                 if (hasWindowFocus() && manager.isActive(input) && insets != null && insets.isVisible(WindowInsets.Type.ime())) {

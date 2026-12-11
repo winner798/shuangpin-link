@@ -52,6 +52,23 @@ def run(work):
             except subprocess.TimeoutExpired:
                 return ""
         try:
+            # Instrumentation restarts the keyboard's process. Rebind it to a real
+            # input field and wait for its authenticated clipboard session first.
+            end = time.monotonic() + 15
+            while "Pairing written to the installed keyboard" not in report():
+                if time.monotonic() >= end:
+                    raise AssertionError("Android pairing setup was not reached: " + report())
+                time.sleep(.5)
+            subprocess.run(["adb", "shell", "am start -S -W -n io.github.winner798.keyboardpreview/.PreviewActivity"], check=True)
+            subprocess.run(["adb", "shell", "input tap 200 300"], check=True)
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                if store.set_image_capability(owner, True)["peerEnabled"]:
+                    break
+                time.sleep(.5)
+            else:
+                raise AssertionError("Android did not open its paired clipboard session: " + report())
+            subprocess.run(["adb", "shell", "am start -W -n io.github.winner798.keyboardpreview/.ImageEditor --ez textOnly true"], check=True)
             end = time.monotonic() + 30
             while time.monotonic() < end:
                 with store.database() as db:
@@ -93,6 +110,8 @@ def run(work):
             assert struct.unpack_from(">II", plain, 16) == (320, 320)
             length = struct.unpack_from(">I", plain, 33)[0]
             assert plain[37:41] == b"IDAT" and len(zlib.decompress(plain[41:41+length])) == 320 * (1+320*4)
+            print("Verified both marked PNG chunks reached the desktop while the keyboard was hidden.", flush=True)
+            subprocess.run(["adb", "shell", "am start -W --activity-single-top -n io.github.winner798.keyboardpreview/.ImageEditor --ez paste true"], check=True)
             eid = uuid.uuid4().hex
             stamp = max(event["sentAt"]+1, int(time.time()*1000))
             store.begin_image(owner,eid,stamp,len(plain))

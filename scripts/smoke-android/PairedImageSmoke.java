@@ -60,14 +60,10 @@ public class PairedImageSmoke extends Instrumentation {
             AccessibilityServiceInfo access=ui.getServiceInfo();
             access.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
             ui.setServiceInfo(access);
-            try (InputStream started = new ParcelFileDescriptor.AutoCloseInputStream(ui.executeShellCommand(
-                    "am start -W -n io.github.winner798.keyboardpreview/.ImageEditor --ez textOnly true"))) {
-                byte[] discard = new byte[512];
-                while (started.read(discard) >= 0) { }
-            }
+            phase("Pairing written to the installed keyboard");
             boolean tapped=false, copied=false, textCopied=false;
             String last="";
-            long end=SystemClock.uptimeMillis()+65000;
+            long end=SystemClock.uptimeMillis()+110000;
             while(SystemClock.uptimeMillis()<end) {
                 for (AccessibilityWindowInfo window : ui.getWindows()) {
                     AccessibilityNodeInfo root=window.getRoot();
