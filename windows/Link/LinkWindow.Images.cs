@@ -42,11 +42,11 @@ internal sealed partial class LinkWindow
             receivingImage?.Cancel();
             imageStatus.Text = "图片传输已取消";
         };
-        retryImage.Click += (_, _) =>
+        retryImage.Click += async (_, _) =>
         {
             if (retrySequence is uint sequence && sequence == PrivateClipboard.Sequence && InteractiveDesktop()
                 && session is { Paused: false, ImagesEnabled: true } && !sessionLocked)
-                CaptureNewImage(sequence);
+                await CaptureNewImage(sequence);
         };
         historyExpiry.Tick += (_, _) => PruneImageCache();
         PruneImageCache();
@@ -164,13 +164,14 @@ internal sealed partial class LinkWindow
             && image.SentAt > now - ClipboardWire.Lifetime && image.SentAt <= now + ClipboardWire.AllowedClockSkew;
     }
 
-    bool CaptureNewImage(uint sequence)
+    async Task<bool> CaptureNewImage(uint sequence)
     {
         if (clipboardLink == null || session is not { Paused: false, ImagesEnabled: true } active) return false;
+        var link = clipboardLink;
         try
         {
-            var source = ClipboardImages.Capture(Handle, sequence, probeOnly: true);
-            if (source == null) return false;
+            var source = await Task.Run(() => ClipboardImages.Capture(0, sequence, probeOnly: true));
+            if (source == null || clipboardLink != link || sequence != PrivateClipboard.Sequence || !InteractiveDesktop()) return false;
             sendingImage?.Cancel();
             retrySequence = null;
             retryImage.Enabled = false;
@@ -188,7 +189,8 @@ internal sealed partial class LinkWindow
             cancelImage.Enabled = true;
             _ = UploadImage(new Relay(active.Server, active.Device.Token), active, sequence, timestamp, cancel);
         }
-        catch (Exception error) when (error is InvalidDataException or ExternalException or IOException or UnauthorizedAccessException)
+        catch (ExternalException) { return false; }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException)
         { imageStatus.Text = error is InvalidDataException ? error.Message : "无法读取图片，请重新复制"; }
         return true;
     }

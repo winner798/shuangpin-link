@@ -79,6 +79,15 @@ internal class LinkHttp(server: String, private val token: String) {
         apiVersion: Int = 1,
     ): JSONObject? = exchange(method, route, responseLimit, apiVersion, body?.let { { it.toString().toByteArray() } })
 
+    suspend fun putClipboard(packet: ClipboardCodec.Packet, responseLimit: Int) {
+        exchange("PUT", "clip", responseLimit, 2) {
+            // The packet is generated locally. Keep base64 unescaped so a
+            // maximum-sized clipboard item fits within the relay request limit.
+            "{\"id\":\"${packet.id}\",\"sentAt\":${packet.sentAt},\"envelope\":\"${packet.envelope}\"}"
+                .toByteArray(Charsets.US_ASCII)
+        }
+    }
+
     suspend fun putImageChunk(event: ImageEvent, index: Int, envelope: String) {
         val length = event.length(index)
         require(envelope.length == ((length + 28 + 2) / 3) * 4)

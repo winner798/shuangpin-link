@@ -52,6 +52,22 @@ def run(work):
             except subprocess.TimeoutExpired:
                 return ""
         try:
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                with store.database() as db:
+                    text_clip = store.read_clip_v2(db, owner, 0)
+                if text_clip:
+                    break
+                time.sleep(.5)
+            else:
+                raise AssertionError("No Android text reached the desktop while the keyboard was hidden: " + report())
+            clip_domain = b"ime-sync/v2/clip"
+            clip_key = HKDF(hashes.SHA256(), 32, clip_domain, b"peer-to-owner").derive(secret)
+            frame = base64.b64decode(text_clip["envelope"], validate=True)
+            tag = clip_domain + f'\npeer\n{text_clip["id"]}\n{text_clip["sentAt"]}'.encode()
+            assert AESGCM(clip_key).decrypt(frame[:12], frame[12:], tag) == b"Android copy while keyboard is hidden"
+            print("Verified the paired desktop can decrypt Android text copied with the keyboard hidden.", flush=True)
+            subprocess.run(["adb", "shell", "am start -S -W -n io.github.winner798.keyboardpreview/.ImageEditor"], check=True)
             end = time.monotonic() + 80
             while time.monotonic() < end:
                 if store.set_image_capability(owner, True)["peerEnabled"]:

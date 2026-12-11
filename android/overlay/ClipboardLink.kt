@@ -2,12 +2,14 @@ package com.osfans.trime.link
 
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.inputmethodservice.InputMethodService
 import android.os.PowerManager
+import android.provider.Settings
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
 import com.osfans.trime.core.data.UserDataManager
@@ -48,23 +50,29 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
     private var inputViewActive = false
     private val power = ime.getSystemService(PowerManager::class.java)
     private val keyguard = ime.getSystemService(KeyguardManager::class.java)
+    private val canObserve = {
+        !sensitive && !settings.prefs.getBoolean("historyPrivateEditor", false) &&
+            power?.isInteractive == true && keyguard?.isDeviceLocked == false &&
+            Settings.Secure.getString(ime.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+                ?.let(ComponentName::unflattenFromString)?.packageName == ime.packageName
+    }
     private val safeFocus = {
         val editor = ime.currentInputEditorInfo
         inputViewActive && ime.isInputViewShown && ime.currentInputConnection != null &&
             editor != null && editor.inputType != InputType.TYPE_NULL && !sensitiveEditor(editor) &&
             power?.isInteractive == true && keyguard?.isDeviceLocked == false
     }
-    val history = LinkHistory(ime, settings, scope, safeFocus)
+    val history = LinkHistory(ime, settings, scope, canObserve)
     val images = LinkImages(ime, settings, scope, safeFocus)
-    private val clipboard = LinkClipboard(ime, settings, scope, history, images, safeFocus)
+    private val clipboard = LinkClipboard(ime, settings, scope, history, images, canObserve, safeFocus)
     private val screenLock = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     protectHistory("historyLock", true)
-                    suspendClipboard()
+                    clipboard.stop()
                 }
-                Intent.ACTION_USER_PRESENT -> protectHistory("historyLock", false)
+                Intent.ACTION_USER_PRESENT -> windowShown()
             }
         }
     }
@@ -87,11 +95,13 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
         if (keyguard?.isDeviceLocked != false || power?.isInteractive != true) protectHistory("historyLock", true)
         settings.prefs.registerOnSharedPreferenceChangeListener(preferenceListener)
         refreshDictionarySync()
+        clipboard.start()
     }
 
     fun editor(info: EditorInfo?) {
         suspendClipboard()
         updateEditorPrivacy(info)
+        clipboard.start()
     }
 
     private fun updateEditorPrivacy(info: EditorInfo?) {
@@ -121,11 +131,13 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
 
     fun suspendClipboard() {
         inputViewActive = false
-        clipboard.stop()
+        history.hide()
+        images.stop()
     }
 
     fun close() {
         suspendClipboard()
+        clipboard.stop()
         dictionaryJob?.cancel()
         if (registered) {
             ime.unregisterReceiver(screenLock)

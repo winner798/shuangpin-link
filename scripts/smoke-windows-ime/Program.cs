@@ -308,6 +308,23 @@ internal static class Program
         await SendChord(window, editor, Keys.Space);
         await WaitFor(() => editor.Text == "V2" && !CandidateWindowVisible(),
             $"{name}: Space did not confirm the literal identifier V2 exactly.");
+        editor.Text = "甲测乙";
+        editor.Select(1, 1);
+        await SendChord(window, editor, Keys.ControlKey, Keys.X);
+        await WaitFor(() => editor.Text == "甲乙", $"{name}: Ctrl+X did not cut the selection.");
+        await SendChord(window, editor, Keys.ControlKey, Keys.V);
+        await WaitFor(() => editor.Text == "甲测乙", $"{name}: Ctrl+V did not paste the selection back.");
+        editor.Select(3, 0);
+        await TypeCode(window, editor, keys);
+        await SendChord(window, editor, Keys.Space);
+        await WaitFor(() => editor.Text == "甲测乙你好" && CandidateWindowVisible(),
+            $"{name}: expected predictions before the editor shortcut.");
+        await SendChord(window, editor, Keys.ControlKey, Keys.X);
+        await WaitFor(() => editor.Text == "甲测乙你好" && !CandidateWindowVisible(),
+            $"{name}: Ctrl+X with an empty selection did not dismiss suggestions safely.");
+        editor.Select(0, editor.TextLength);
+        await SendChord(window, editor, Keys.ControlKey, Keys.X);
+        await WaitFor(() => editor.TextLength == 0, $"{name}: Ctrl+X failed after dismissing predictions.");
         editor.Clear();
     }
 

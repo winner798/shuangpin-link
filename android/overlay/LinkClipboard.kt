@@ -23,6 +23,7 @@ internal class LinkClipboard(
     private val scope: CoroutineScope,
     private val history: LinkHistory,
     private val images: LinkImages,
+    private val canObserve: () -> Boolean,
     private val hasInputFocus: () -> Boolean,
 ) {
     private val clipboard = requireNotNull(context.getSystemService(ClipboardManager::class.java))
@@ -31,6 +32,7 @@ internal class LinkClipboard(
     private var sentAt = 0L
     private var observing = false
     private var expiryJob: Job? = null
+    private var capturedAt: Long? = null
 
     private class Session(val pairing: ClipboardPairing, openedAt: Long) {
         val client = LinkHttp(pairing.device.server, pairing.device.token)
@@ -46,23 +48,33 @@ internal class LinkClipboard(
     }
 
     fun start() {
-        if (!hasInputFocus()) {
+        if (!canObserve()) {
             stop()
             return
         }
         if (!observing) {
             observing = true
             clipboard.addPrimaryClipChangedListener(changeListener)
-            if (history.enabled) {
-                capture(currentOnly = true)
-                history.refreshOnOpen()
-                expiryJob = scope.launch {
-                    while (isActive) {
-                        delay(60_000)
-                        if (history.enabled) history.refreshIfExpired() else history.hide()
+            expiryJob = scope.launch {
+                while (isActive) {
+                    delay(1_000)
+                    if (!canObserve()) {
+                        stop()
+                        return@launch
                     }
+                    // A change callback can arrive before Android exposes its payload.
+                    capture()
+                    if (history.enabled && hasInputFocus()) history.refreshIfExpired()
                 }
             }
+        }
+        session?.takeIf(::isAuthorized)?.let { active ->
+            if (hasInputFocus()) images.start(active.pairing)
+            capture()
+        }
+        if (history.enabled && hasInputFocus()) {
+            capture(currentOnly = true)
+            history.refreshOnOpen()
         }
         if (session?.let(::isAuthorized) == true) return
         stopSession()
@@ -84,6 +96,7 @@ internal class LinkClipboard(
         expiryJob = null
         if (observing) clipboard.removePrimaryClipChangedListener(changeListener)
         observing = false
+        capturedAt = null
         stopSession()
     }
 
@@ -98,16 +111,18 @@ internal class LinkClipboard(
     }
 
     private fun isAuthorized(active: Session): Boolean =
-        session === active && hasInputFocus() && settings.allowsClipboard(active.pairing.record)
+        session === active && canObserve() && settings.allowsClipboard(active.pairing.record)
 
     private fun capture(currentOnly: Boolean = false) {
-        if (!observing || !hasInputFocus()) return
+        if (!observing || !canObserve()) return
         val active = session?.takeIf { !currentOnly && isAuthorized(it) }
         if (active == null && !history.enabled) return
         val description = runCatching { clipboard.primaryClipDescription }.getOrNull()
-        if (active != null) images.changed(description)
+        if (description != null && description.timestamp == capturedAt && !currentOnly) return
+        if (active != null && hasInputFocus()) images.changed(description)
         // Authenticated incoming items are recorded by receivePacket, never by an OS label.
         if (description?.isRemote() == true) {
+            capturedAt = description.timestamp
             val receipt = description.trustedReceipt()
             if (active != null && !receipt) {
                 active.localChange++
@@ -118,20 +133,25 @@ internal class LinkClipboard(
             else if (!receipt) history.hidePreview()
             return
         }
-        val canSend = active != null && (description == null || description.timestamp > active.lastClipTimestamp)
-        if (active != null && (canSend || description?.isSensitive() == true)) {
-            if (description != null) active.lastClipTimestamp = maxOf(active.lastClipTimestamp, description.timestamp)
+        val canSend = active != null && description != null && description.timestamp > active.lastClipTimestamp
+        if (description == null) return
+        val clip = if (!description.isSensitive() && (history.enabled || canSend)) {
+            runCatching { clipboard.primaryClip }.getOrNull() ?: return
+        } else null
+        if (clip != null && clip.description.timestamp != description.timestamp) return
+        if (!currentOnly) capturedAt = description.timestamp
+        if (active != null && (canSend || description.isSensitive())) {
+            active.lastClipTimestamp = maxOf(active.lastClipTimestamp, description.timestamp)
             active.localChange++
             active.pending = null
-            active.privateClip = description?.isSensitive() == true
+            active.privateClip = description.isSensitive()
         }
         history.hidePreview()
-        if (description == null || description.isSensitive() || (!history.enabled && !canSend)) return
+        if (clip == null || description.isSensitive()) return
         if (currentOnly && !history.canImport(description.timestamp)) return
-        val clip = runCatching { clipboard.primaryClip }.getOrNull() ?: return
         val current = clip.description
         if (current.isSensitive() && active != null) active.privateClip = !current.trustedReceipt()
-        if (current.timestamp != description.timestamp || current.isSensitive() || current.isRemote() || clip.itemCount != 1) return
+        if (current.isSensitive() || current.isRemote() || clip.itemCount != 1) return
         val item = clip.getItemAt(0)
         val text = item.text?.toString() ?: item.uri?.takeIf { it.scheme == "https" || it.scheme == "http" }?.toString()
         if (text.isNullOrEmpty() || text.length > CLIP_LIMIT) return
@@ -158,13 +178,13 @@ internal class LinkClipboard(
                 continue
             }
             try {
-                val body = JSONObject().put("id", packet.id).put("sentAt", packet.sentAt).put("envelope", packet.envelope)
-                active.client.call("PUT", "clip", body, responseLimit = RESPONSE_LIMIT, apiVersion = 2)
+                active.client.putClipboard(packet, RESPONSE_LIMIT)
                 if (active.pending == packet) active.pending = null
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
                 if (credentialsRejected(active, error)) return
+                if (error is LinkHttpError && error.code == 400 && active.pending == packet) active.pending = null
                 delay(1_500)
             }
         }
@@ -174,6 +194,10 @@ internal class LinkClipboard(
     private suspend fun receive(active: Session) {
         var revision = 0L
         while (currentCoroutineContext().isActive && isAuthorized(active)) {
+            if (!hasInputFocus()) {
+                delay(1_000)
+                continue
+            }
             val localChange = active.localChange
             try {
                 val data = active.client.call("GET", "clip?after=$revision&wait=20", responseLimit = RESPONSE_LIMIT, apiVersion = 2)
@@ -186,6 +210,7 @@ internal class LinkClipboard(
                     delay(250)
                     continue
                 }
+                if (!hasInputFocus()) continue
                 revision = nextRevision
                 if (localChange != active.localChange || active.pending != null || active.privateClip || !isAuthorized(active)) continue
                 receivePacket(active, data)
@@ -226,7 +251,7 @@ internal class LinkClipboard(
     }
 
     private fun credentialsRejected(active: Session, error: Exception): Boolean {
-        if (error !is LinkHttpError || (error.code != 401 && error.code != 409)) return false
+        if (error !is LinkHttpError || error.code != 401) return false
         if (session === active) stopSession()
         return true
     }

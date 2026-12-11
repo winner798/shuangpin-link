@@ -16,6 +16,32 @@ internal static class PrivateClipboard
         || data.GetDataPresent("CanUploadToCloudClipboard", false)
         || data.GetDataPresent("CanIncludeInClipboardHistory", false);
 
+    internal static (uint Sequence, string? Text) ReadText(uint sequence)
+    {
+        if (!OpenClipboard(0)) throw new ExternalException();
+        try
+        {
+            if (sequence != Sequence || new[] { ExclusionFormat, "CanUploadToCloudClipboard", "CanIncludeInClipboardHistory" }
+                .Any(name => IsClipboardFormatAvailable(RegisterClipboardFormatW(name)))) return (sequence, null);
+            if (!IsClipboardFormatAvailable(UnicodeText)) return (sequence, null);
+            // A delayed format can wait on its owner and advance the sequence when rendered.
+            nint memory = GetClipboardData(UnicodeText);
+            uint renderedSequence = Sequence;
+            if (memory == 0) return (renderedSequence, null);
+            int characters = (int)Math.Min(GlobalSize(memory) / sizeof(char), (nuint)(ClipboardWire.TextLimit + 1));
+            nint address = GlobalLock(memory);
+            if (address == 0) return (renderedSequence, null);
+            try
+            {
+                string value = Marshal.PtrToStringUni(address, characters) ?? "";
+                int end = value.IndexOf('\0');
+                return (renderedSequence, end > 0 ? value[..end] : null);
+            }
+            finally { GlobalUnlock(memory); }
+        }
+        finally { CloseClipboard(); }
+    }
+
     internal static bool Write(nint window, uint sequence, string text)
     {
         byte[] encoded = new byte[(text.Length + 1) * sizeof(char)];
@@ -75,9 +101,12 @@ internal static class PrivateClipboard
     [DllImport("user32.dll")] static extern bool OpenClipboard(nint window);
     [DllImport("user32.dll")] static extern bool EmptyClipboard();
     [DllImport("user32.dll")] static extern bool CloseClipboard();
+    [DllImport("user32.dll")] static extern bool IsClipboardFormatAvailable(uint format);
+    [DllImport("user32.dll")] static extern nint GetClipboardData(uint format);
     [DllImport("user32.dll")] static extern nint SetClipboardData(uint format, nint memory);
     [DllImport("kernel32.dll")] static extern nint GlobalAlloc(uint flags, nuint bytes);
     [DllImport("kernel32.dll")] static extern nint GlobalLock(nint memory);
+    [DllImport("kernel32.dll")] static extern nuint GlobalSize(nint memory);
     [DllImport("kernel32.dll")] static extern bool GlobalUnlock(nint memory);
     [DllImport("kernel32.dll")] static extern nint GlobalFree(nint memory);
 }

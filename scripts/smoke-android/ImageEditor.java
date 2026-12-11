@@ -46,6 +46,21 @@ public class ImageEditor extends Activity {
         root.addView(input);
         root.addView(result);
         setContentView(root);
+        if (getIntent().getBooleanExtra("textOnly", false)) {
+            input.setVisibility(View.GONE);
+            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+            Button copy = new Button(this);
+            copy.setText("Copy synthetic text");
+            copy.setOnClickListener(view -> {
+                WindowInsets insets = root.getRootWindowInsets();
+                if (insets == null || insets.isVisible(WindowInsets.Type.ime())) return;
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(
+                    "fixture", "Android copy while keyboard is hidden"));
+                result.setText("Synthetic text copied");
+            });
+            root.addView(copy);
+            return;
+        }
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         input.requestFocus();
         input.post(new Runnable() {

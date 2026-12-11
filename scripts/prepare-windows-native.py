@@ -171,6 +171,47 @@ def add_passive_predictions(source, native):
             '    _EndLinkPrediction(true);\n    _DeleteCandidateList();')
 
 
+def bypass_editor_shortcuts(source):
+    tsf = source / 'WeaselTSF'
+    events = tsf / 'KeyEventSink.cpp'
+    replace(tsf / 'WeaselTSF.h', '  HWND _linkPredictionWindow = nullptr;', '''  HWND _linkPredictionWindow = nullptr;
+  bool _linkDismissBeforeTyping = false;
+  bool _PassEditorShortcut(WPARAM key, BOOL* eaten);''')
+    replace(events, 'static weasel::KeyEvent prevKeyEvent;', '''bool WeaselTSF::_PassEditorShortcut(WPARAM key, BOOL* eaten) {
+  if (_IsComposing()) return false;
+  if (key != VK_CONTROL && key != VK_LCONTROL && key != VK_RCONTROL &&
+      (!(GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000) ||
+       (key != 'X' && key != 'C' && key != 'V' && key != 'A' && key != 'Z' && key != 'Y')))
+    return false;
+  if (_linkPredictionContext && key != VK_CONTROL && key != VK_LCONTROL && key != VK_RCONTROL) {
+    _EndLinkPrediction(false);
+    _linkDismissBeforeTyping = true;
+  }
+  _fTestKeyDownPending = _fTestKeyUpPending = FALSE;
+  *eaten = FALSE;
+  return true;
+}
+
+static weasel::KeyEvent prevKeyEvent;''')
+    for name in ('OnTestKeyDown', 'OnKeyDown', 'OnTestKeyUp', 'OnKeyUp'):
+        replace_pattern(events, rf'(?s)(STDAPI WeaselTSF::{name}\(ITfContext\* pContext,.*?BOOL\* pfEaten\) \{{)',
+                        lambda match: match[0] + '\n  if (_PassEditorShortcut(wParam, pfEaten)) return S_OK;')
+    replace(events, '  const HWND focus = GetFocus();', '''  if (_linkDismissBeforeTyping) {
+    _linkDismissBeforeTyping = false;
+    m_client.ClearComposition(true);
+  }
+  const HWND focus = GetFocus();''')
+    replace(tsf / 'Composition.cpp', '  _EndLinkPrediction(true);\n  m_client.ClearComposition();',
+            '  _EndLinkPrediction(true);\n  _linkDismissBeforeTyping = false;\n  m_client.ClearComposition();')
+    replace(source / 'WeaselIPC/PipeChannel.cpp', '''  while (_Invalid(pipe = _TryConnect()))
+    ::WaitNamedPipe(name, 500);''', '''  const auto deadline = GetTickCount64() + 500;
+  while (_Invalid(pipe = _TryConnect())) {
+    const auto now = GetTickCount64();
+    if (now >= deadline) _ThrowCode(ERROR_SEM_TIMEOUT);
+    if (!::WaitNamedPipe(name, static_cast<DWORD>(deadline - now))) _ThrowLastError;
+  }''')
+
+
 def write_overlay(source, version, boost):
     native = ROOT / 'windows/Native'
     for name, destination in (
@@ -353,6 +394,7 @@ fs::path WeaselUserDataPath() {
   }''')
     globals_cpp = tsf / 'Globals.cpp'
     add_passive_predictions(source, native)
+    bypass_editor_shortcuts(source)
     for old, new in (
         ('c_clsidTextService', '0xa6d4a312, 0x7df3, 0x4bd0, {0x9d, 0x84, 0xbb, 0xd2, 0x5b, 0xc6, 0x0a, 0xa1}'),
         ('c_guidProfile', '0x40cfbb46, 0x1eb1, 0x41f3, {0xa3, 0x36, 0x75, 0xcb, 0x9a, 0x13, 0x7b, 0xd2}'),

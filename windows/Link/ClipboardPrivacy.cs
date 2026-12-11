@@ -14,6 +14,7 @@ internal sealed partial class LinkWindow
     OutgoingClip? clipboardPending;
     uint lastClipboardSequence;
     uint syncBaseline;
+    bool readingClipboard;
     long lastClipboardSentAt;
     bool clipboardPeerReady;
     bool changingClipboardPair;
@@ -98,19 +99,46 @@ internal sealed partial class LinkWindow
         lastClipboardSequence = sequence;
         clipboardPending = null;
         NoteLocalClipboardChange();
+        if (!readingClipboard) _ = ReadClipboardChanges();
+    }
+
+    async Task ReadClipboardChanges()
+    {
+        readingClipboard = true;
+        try
+        {
+            long generation;
+            do
+            {
+                generation = localClipboardGeneration;
+                await ReadClipboardChange(lastClipboardSequence, generation);
+            } while (generation != localClipboardGeneration && !exiting && !IsDisposed);
+        }
+        finally { readingClipboard = false; }
+    }
+
+    async Task ReadClipboardChange(uint sequence, long generation)
+    {
+        var link = clipboardLink;
         bool send = clipboardPeerReady && clipboardLink is { IsCancellationRequested: false } && sequence != syncBaseline;
         if ((!CanRecordHistory && !send) || !InteractiveDesktop()) return;
         try
         {
-            var clipboard = Clipboard.GetDataObject();
-            if (clipboard is null || PrivateClipboard.IsProtected(clipboard)) return;
-            if (send && session is { ImagesEnabled: true } && CaptureNewImage(sequence)) return;
-            if (clipboard.GetData(DataFormats.UnicodeText, autoConvert: false) is not string { Length: > 0 } text
-                || text.Contains('\0') || ClipEncoding.GetByteCount(text) > ClipboardWire.TextLimit
-                || sequence != PrivateClipboard.Sequence) return;
+            if (send && session is { ImagesEnabled: true } && await CaptureNewImage(sequence)) return;
+            (uint Sequence, string? Text) snapshot;
+            for (int attempt = 0; ; attempt++)
+            {
+                if (generation != localClipboardGeneration || sequence != PrivateClipboard.Sequence) return;
+                try { snapshot = await Task.Run(() => PrivateClipboard.ReadText(sequence)); break; }
+                catch (ExternalException) when (attempt < 5) { await Task.Delay(50 * (attempt + 1)); }
+            }
+            if (generation != localClipboardGeneration || snapshot.Sequence != PrivateClipboard.Sequence ||
+                exiting || IsDisposed || !InteractiveDesktop()) return;
+            sequence = lastClipboardSequence = snapshot.Sequence;
+            if (snapshot.Text is not { Length: > 0 } text || ClipEncoding.GetByteCount(text) > ClipboardWire.TextLimit) return;
 
             _ = AddHistory(text);
-            if (!send || session is not { Paused: false } device) return;
+            if (!send || clipboardLink != link || !clipboardPeerReady || session is not { Paused: false } device) return;
             long sentAt = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), lastClipboardSentAt + 1);
             string id = Guid.NewGuid().ToString("N");
             byte[] bytes = ClipEncoding.GetBytes(text);
@@ -181,7 +209,7 @@ internal sealed partial class LinkWindow
                 if (clip.Envelope is null || session == null || clip.SentAt <= session.AcceptedClipboardTime) continue;
                 if (session.ImagesEnabled ? clip.SentAt <= lastLocalClipboardAt
                     : clipboardPending != null || localChange != localClipboardGeneration) continue;
-                ApplyAuthenticatedClipboard(key, clip, PrivateClipboard.Sequence, token);
+                await ApplyAuthenticatedClipboard(key, clip, PrivateClipboard.Sequence, token);
             }
             catch (Exception error) when (Retryable(error, token))
             {
@@ -199,7 +227,7 @@ internal sealed partial class LinkWindow
         }
     }
 
-    void ApplyAuthenticatedClipboard(string key, Clip clip, uint sequence, CancellationToken token)
+    async Task ApplyAuthenticatedClipboard(string key, Clip clip, uint sequence, CancellationToken token)
     {
         if (session is not { Paused: false } active || clip is not { Id: { } id, Sender: { } sender, Envelope: { } envelope })
             return;
@@ -209,17 +237,25 @@ internal sealed partial class LinkWindow
         {
             string text = ClipEncoding.GetString(plain);
             if (text.Contains('\0')) throw new InvalidDataException("剪贴板文字格式无效。");
-            token.ThrowIfCancellationRequested();
-            if (sequence != PrivateClipboard.Sequence || !InteractiveDesktop()) return;
-            session = active with { AcceptedClipboardTime = clip.SentAt };
-            SaveSession();
-            if (PrivateClipboard.Write(Handle, sequence, text))
+            for (int attempt = 0; ; attempt++)
             {
+                token.ThrowIfCancellationRequested();
+                if (session is not { Paused: false } current || current.Device != active.Device ||
+                    clip.SentAt <= current.AcceptedClipboardTime || sequence != PrivateClipboard.Sequence || !InteractiveDesktop()) return;
+                try { if (!PrivateClipboard.Write(Handle, sequence, text)) return; }
+                catch (ExternalException) when (attempt < 7)
+                {
+                    await Task.Delay(50 * (attempt + 1), token);
+                    continue;
+                }
+                session = current with { AcceptedClipboardTime = clip.SentAt };
+                SaveSession();
                 lastClipboardSequence = PrivateClipboard.Sequence;
                 clipboardPending = null;
                 sendingImage?.Cancel();
                 receivingImage?.Cancel();
                 _ = AddHistory(text);
+                return;
             }
         }
         finally { CryptographicOperations.ZeroMemory(plain); }
