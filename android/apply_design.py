@@ -1,5 +1,6 @@
 """Wire the Android frontend to the embedded keyboard engine and app settings."""
 
+import re
 import shutil
 from pathlib import Path
 
@@ -228,6 +229,16 @@ def apply_design(src, assets):
     emit_candidates = "        when (val candidates = response.candidates) {"
     apply_edit(engine, emit_candidates, """        hasLinkPrediction = response.candidates.candidates.isNotEmpty() && getRimeRawInput().isEmpty()
 """ + emit_candidates)
+    # Undo the previous numbering overlay when preparing an existing build tree.
+    engine.write_text(re.sub(r"(?ms)^            is Candidates\.Bulk -> \{\n                val pageSize = schemaCached\.pageSize\n.*?^            \}",
+        "            is Candidates.Bulk -> handleRimeMessage(9, arrayOf(candidates))", engine.read_text(encoding="utf-8")), encoding="utf-8")
+    schema = java / "core/RimeSchema.kt"
+    schema_text = schema.read_text(encoding="utf-8").replace("    val pageSize: Int\n", "")
+    schema.write_text(re.sub(r'(?m)^            pageSize = it.getInt\("menu/page_size"\)\n[^\n]*\n', "", schema_text), encoding="utf-8")
+    compact = java / "ime/candidates/CandidateItemUi.kt"
+    compact_text = compact.read_text(encoding="utf-8")
+    compact.write_text(re.sub(r"(?ms)^        text\.text = if \(item\.label\.isEmpty\(\)\).*?^        \}",
+        "        text.text = item.text", compact_text), encoding="utf-8")
     popup = java / "ime/candidates/popup/LabeledCandidateItemUi.kt"
     popup_text = popup.read_text(encoding="utf-8")
     # Candidate indices remain in Rime; touch targets only render text and comments.
