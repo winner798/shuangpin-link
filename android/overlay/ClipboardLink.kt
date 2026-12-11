@@ -51,8 +51,7 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
     private val power = ime.getSystemService(PowerManager::class.java)
     private val keyguard = ime.getSystemService(KeyguardManager::class.java)
     private val canObserve = {
-        !sensitive && !settings.prefs.getBoolean("historyPrivateEditor", false) &&
-            power?.isInteractive == true && keyguard?.isDeviceLocked == false &&
+        power?.isInteractive == true && keyguard?.isDeviceLocked == false &&
             Settings.Secure.getString(ime.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
                 ?.let(ComponentName::unflattenFromString)?.packageName == ime.packageName
     }
@@ -63,7 +62,7 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
             power?.isInteractive == true && keyguard?.isDeviceLocked == false
     }
     val history = LinkHistory(ime, settings, scope, canObserve)
-    val images = LinkImages(ime, settings, scope, safeFocus)
+    val images = LinkImages(ime, settings, scope, canObserve, safeFocus)
     private val clipboard = LinkClipboard(ime, settings, scope, history, images, canObserve, safeFocus)
     private val screenLock = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -107,7 +106,6 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
     private fun updateEditorPrivacy(info: EditorInfo?) {
         val wasSensitive = sensitive
         sensitive = sensitiveEditor(info)
-        if (info != null) protectHistory("historyPrivateEditor", sensitive)
         if (!registered) start()
         else if (wasSensitive != sensitive) refreshDictionarySync()
     }
@@ -120,7 +118,7 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
 
     private fun protectHistory(key: String, protected: Boolean) {
         if (!settings.unlocked || settings.prefs.getBoolean(key, false) == protected) return
-        // Persist both ends of a private interval so process death cannot resurrect a clip from it.
+        // Do not import clipboard items copied while the display was locked.
         settings.prefs.edit().putBoolean(key, protected).putLong("historyAfter", System.currentTimeMillis()).commit()
     }
 
@@ -132,7 +130,6 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
     fun suspendClipboard() {
         inputViewActive = false
         history.hide()
-        images.stop()
     }
 
     fun close() {

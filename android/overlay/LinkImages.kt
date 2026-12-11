@@ -38,6 +38,7 @@ internal class LinkImages(
     private val ime: InputMethodService,
     private val settings: LinkSettings,
     private val scope: CoroutineScope,
+    private val canObserve: () -> Boolean,
     private val safe: () -> Boolean,
 ) {
     private val clipboard = requireNotNull(ime.getSystemService(ClipboardManager::class.java))
@@ -54,18 +55,18 @@ internal class LinkImages(
     private var observed = 0L
     private var generation = 0L
     private val enabled get() = settings.unlocked && settings.prefs.getBoolean("images", false)
-    private fun allowed(p: ClipboardPairing) = pairing === p && enabled && safe() && settings.allowsClipboard(p.record)
+    private fun allowed(p: ClipboardPairing) = pairing === p && enabled && canObserve() && settings.allowsClipboard(p.record)
 
     fun start(p: ClipboardPairing) {
         if (!enabled && settings.prefs.getBoolean("imageDisablePending", false)) {
             scope.launch { runCatching { settings.announceImages(p) } }
         }
-        if (!enabled || !safe() || pairing === p) return
+        if (!enabled || !canObserve() || pairing === p) return
         stop()
         pairing = p
         watcher = scope.launch { watch(p) }
         val desc = clipboard.primaryClipDescription ?: return
-        if (desc.label?.toString() == REMOTE_LABEL) {
+        if (settings.isClipboardReceipt(desc)) {
             restorePreview(p, desc)
         } else if (desc.timestamp > maxOf(settings.prefs.getLong("imagesSince", Long.MAX_VALUE),
                 settings.prefs.getLong("imageSent", 0), settings.prefs.getLong("historyAfter", 0))
@@ -73,6 +74,7 @@ internal class LinkImages(
             changed(desc)
         } else {
             lastLocal = desc.timestamp
+            observed = desc.timestamp
         }
     }
 
@@ -98,15 +100,15 @@ internal class LinkImages(
     fun changed(desc: ClipDescription?) {
         val p = pairing ?: return
         if (!allowed(p)) return
-        if (desc?.label?.toString() == REMOTE_LABEL) return
-        if (desc != null && observed == desc.timestamp) return
+        if (desc == null || settings.isClipboardReceipt(desc)) return
+        if (observed == desc.timestamp) return
+        val image = desc.hasMimeType("image/*") && ClipboardCodec.isFresh(desc.timestamp)
+        val clip = if (image) runCatching { clipboard.primaryClip }.getOrNull() ?: return else null
+        if (clip != null && clip.description.timestamp != desc.timestamp) return
         reset()
-        observed = desc?.timestamp ?: 0L
-        lastLocal = desc?.timestamp ?: System.currentTimeMillis()
-        if (desc == null || desc.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true ||
-            !desc.hasMimeType("image/*") || !ClipboardCodec.isFresh(desc.timestamp)) return
-        val clip = clipboard.primaryClip ?: return
-        if (clip.itemCount != 1 || clip.description.timestamp != desc.timestamp) return
+        observed = desc.timestamp
+        lastLocal = desc.timestamp
+        if (clip == null || clip.itemCount != 1) return
         val uri = clip.getItemAt(0).uri ?: return
         if (uri.scheme != "content" || uri.authority == "${ime.packageName}.link-images") return
         upload(p, uri, desc.timestamp)
@@ -128,7 +130,7 @@ internal class LinkImages(
             var started = false
             try {
                 if (!settings.announceImages(p)) throw LinkHttpError(409)
-                val keep = settings.prefs.getBoolean("imageMetadata", false)
+                val keep = settings.prefs.getBoolean("imageMetadata", true)
                 val data = runInterruptible(Dispatchers.IO) {
                     readImage(uri).let { original ->
                         ImageFormats.inspect(original)
@@ -206,7 +208,9 @@ internal class LinkImages(
                     if (!settings.announceImages(p)) { delay(10_000); continue }
                     announced = true
                 }
+                if (!safe()) { delay(1_000); continue }
                 val metadata = client.call("GET", "image?after=$revision&wait=20", responseLimit = 512, apiVersion = 3) ?: continue
+                if (!safe()) continue
                 val next = metadata.getLong("revision")
                 require(next > revision)
                 revision = next
@@ -223,12 +227,10 @@ internal class LinkImages(
     }
 
     private fun canReceive(p: ClipboardPairing, e: ImageEvent): Boolean {
-        if (!allowed(p) || !ClipboardCodec.isFresh(e.at) || e.at <= maxOf(lastLocal,
+        if (!allowed(p) || !safe() || !ClipboardCodec.isFresh(e.at) || e.at <= maxOf(lastLocal,
                 settings.prefs.getLong("clipboardReceivedAtV2", 0))) return false
         val description = clipboard.primaryClipDescription ?: return true
-        if (description.label?.toString() == REMOTE_LABEL && description.extras?.getString(RECEIPT) ==
-            settings.prefs.getString(RECEIPT, "") && description.timestamp == settings.prefs.getLong("historyReceiptTime", -1)) return true
-        return description.timestamp < e.at && description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) != true
+        return settings.isClipboardReceipt(description) || description.timestamp < e.at
     }
 
     private fun download(p: ClipboardPairing, event: ImageEvent) {
@@ -256,12 +258,11 @@ internal class LinkImages(
                 if (!settings.recordClipboardReceipt(p.record, event.at)) { reset(); return@launch }
                 val clip = ClipData(REMOTE_LABEL, arrayOf(image.mime), ClipData.Item(image.uri))
                 clip.description.extras = PersistableBundle().apply {
-                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                    putString(RECEIPT, event.id)
+                    putString(CLIPBOARD_RECEIPT, event.id)
                 }
                 clipboard.setPrimaryClip(clip)
                 val desc = clipboard.primaryClipDescription
-                if (desc?.extras?.getString(RECEIPT) == event.id) settings.prefs.edit().putString(RECEIPT, event.id)
+                if (desc?.extras?.getString(CLIPBOARD_RECEIPT) == event.id) settings.prefs.edit().putString(CLIPBOARD_RECEIPT, event.id)
                     .putLong("historyReceiptTime", desc.timestamp).apply()
                 preview(image)
             } catch (c: CancellationException) { throw c }
@@ -275,8 +276,7 @@ internal class LinkImages(
     }
 
     private fun restorePreview(p: ClipboardPairing, desc: ClipDescription) {
-        if (!desc.hasMimeType("image/*") || desc.extras?.getString(RECEIPT) != settings.prefs.getString(RECEIPT, "") ||
-            desc.timestamp != settings.prefs.getLong("historyReceiptTime", -1)) return
+        if (!desc.hasMimeType("image/*") || !settings.isClipboardReceipt(desc)) return
         val uri = clipboard.primaryClip?.getItemAt(0)?.uri ?: return
         if (uri.authority != "${ime.packageName}.link-images") return
         transfer = scope.launch {
@@ -347,7 +347,4 @@ internal class LinkImages(
         else -> "图片传输失败"
     }
 
-    companion object {
-        const val RECEIPT = "io.github.winner798.shuangpinlink.RECEIPT"
-    }
 }

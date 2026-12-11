@@ -172,7 +172,7 @@ class LinkActivity : ComponentActivity() {
             pause = addSwitch(this, "暂停剪贴板收发与记录", "paused", false)
             clipboardStatus = addStatus(this, "", top = 8)
             imageSharing = addSwitch(this, "图片互传", "images", false)
-            keepImageMetadata = addSwitch(this, "发送时保留原图元数据（可能包含位置）", "imageMetadata", false)
+            keepImageMetadata = addSwitch(this, "发送时保留原图元数据（可能包含位置）", "imageMetadata", true)
             addStatus(this, "与已配对电脑自动收发 PNG、JPEG、WebP 和 GIF，每张最多 8 MiB。键盘顶栏可查看进度、取消或点选图片粘贴。")
             addSwitch(this, "保存本机剪贴板历史", "history", true)
             addStatus(this, "点键盘顶栏的「剪贴板」或复制预览即可查看、粘贴和删除。历史在本机加密保存，最多 50 条，保留 7 天。")
@@ -551,7 +551,7 @@ class LinkActivity : ComponentActivity() {
         pause.isChecked = settings.prefs.getBoolean("paused", false)
         imageSharing.isChecked = settings.prefs.getBoolean("images", false)
         imageSharing.isEnabled = device != null
-        keepImageMetadata.isChecked = settings.prefs.getBoolean("imageMetadata", false)
+        keepImageMetadata.isChecked = settings.prefs.getBoolean("imageMetadata", true)
         keepImageMetadata.isEnabled = device != null && imageSharing.isChecked
         share.isChecked = settings.prefs.getBoolean("share", true)
         bindingPreferences = false
@@ -565,7 +565,7 @@ class LinkActivity : ComponentActivity() {
         clipboardStatus.text = if (paused) {
             "剪贴板收发、记录和键盘预览已暂停。"
         } else {
-            "打开键盘时自动同步。系统标记为敏感的内容会跳过。"
+            "手机解锁且本输入法已选中时，新复制的内容可同步，包括标记为敏感的内容。"
         }
     }
 

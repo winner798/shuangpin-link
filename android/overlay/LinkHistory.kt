@@ -95,7 +95,7 @@ internal class LinkHistory(
     private var previewTime = 0L
     val enabled: Boolean get() = eligible() && settings.unlocked &&
         settings.prefs.getBoolean("history", true) && !settings.prefs.getBoolean("paused", false) &&
-        !settings.prefs.getBoolean("historyPrivateEditor", false) && !settings.prefs.getBoolean("historyLock", false)
+        !settings.prefs.getBoolean("historyLock", false)
 
     fun hide() {
         generation++

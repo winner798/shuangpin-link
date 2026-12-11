@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.*;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.PersistableBundle;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.WindowInsets;
@@ -27,6 +28,10 @@ public class ImageEditor extends Activity {
                 return new InputConnectionWrapper(base, false) {
                     @Override public boolean commitContent(InputContentInfo content, int flags, Bundle opts) {
                         try {
+                            ClipDescription received = getSystemService(ClipboardManager.class).getPrimaryClipDescription();
+                            if (received == null || (received.getExtras() != null &&
+                                received.getExtras().getBoolean(ClipDescription.EXTRA_IS_SENSITIVE)))
+                                throw new IllegalStateException("Received image marked sensitive");
                             content.requestPermission();
                             try (InputStream file = getContentResolver().openInputStream(content.getContentUri())) {
                                 byte[] actual = new byte[ImageSource.PNG.length];
@@ -54,8 +59,10 @@ public class ImageEditor extends Activity {
             copy.setOnClickListener(view -> {
                 WindowInsets insets = root.getRootWindowInsets();
                 if (insets == null || insets.isVisible(WindowInsets.Type.ime())) return;
-                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(
-                    "fixture", "Android copy while keyboard is hidden"));
+                ClipData clip = ClipData.newPlainText("fixture", "First copied item");
+                clip.addItem(new ClipData.Item("Second copied item"));
+                markSensitive(clip);
+                getSystemService(ClipboardManager.class).setPrimaryClip(clip);
                 result.setText("Synthetic text copied");
             });
             root.addView(copy);
@@ -66,18 +73,25 @@ public class ImageEditor extends Activity {
         input.post(new Runnable() {
             final long end = SystemClock.uptimeMillis() + 35000;
             long shownAt;
+            boolean hiding;
             @Override public void run() {
                 if (isFinishing() || SystemClock.uptimeMillis() >= end) return;
                 InputMethodManager manager = getSystemService(InputMethodManager.class);
                 WindowInsets insets = input.getRootWindowInsets();
+                if (hiding && hasWindowFocus() && insets != null && !insets.isVisible(WindowInsets.Type.ime())) {
+                    Uri uri = Uri.parse("content://io.github.winner798.keyboardpreview.images/test.png");
+                    ClipData clip = new ClipData("synthetic test image", new String[]{"image/png"}, new ClipData.Item(uri));
+                    markSensitive(clip);
+                    getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+                    result.setText("Synthetic image copied");
+                    input.postDelayed(() -> manager.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT), 1800);
+                    return;
+                }
                 if (hasWindowFocus() && manager.isActive(input) && insets != null && insets.isVisible(WindowInsets.Type.ime())) {
                     if (shownAt == 0) shownAt = SystemClock.uptimeMillis();
-                    if (SystemClock.uptimeMillis() - shownAt > 750) {
-                        Uri uri = Uri.parse("content://io.github.winner798.keyboardpreview.images/test.png");
-                        getSystemService(ClipboardManager.class).setPrimaryClip(
-                            new ClipData("synthetic test image", new String[]{"image/png"}, new ClipData.Item(uri)));
-                        result.setText("Synthetic image copied");
-                        return;
+                    if (!hiding && SystemClock.uptimeMillis() - shownAt > 750) {
+                        hiding = true;
+                        manager.hideSoftInputFromWindow(input.getWindowToken(), 0);
                     }
                 } else {
                     shownAt = 0;
@@ -89,5 +103,11 @@ public class ImageEditor extends Activity {
                 input.postDelayed(this, 300);
             }
         });
+    }
+
+    private static void markSensitive(ClipData clip) {
+        PersistableBundle flags = new PersistableBundle();
+        flags.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+        clip.getDescription().setExtras(flags);
     }
 }

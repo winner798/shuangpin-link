@@ -65,8 +65,8 @@ def run(work):
             clip_key = HKDF(hashes.SHA256(), 32, clip_domain, b"peer-to-owner").derive(secret)
             frame = base64.b64decode(text_clip["envelope"], validate=True)
             tag = clip_domain + f'\npeer\n{text_clip["id"]}\n{text_clip["sentAt"]}'.encode()
-            assert AESGCM(clip_key).decrypt(frame[:12], frame[12:], tag) == b"Android copy while keyboard is hidden"
-            print("Verified the paired desktop can decrypt Android text copied with the keyboard hidden.", flush=True)
+            assert AESGCM(clip_key).decrypt(frame[:12], frame[12:], tag) == b"First copied item\nSecond copied item"
+            print("Verified the paired desktop can decrypt both items from the marked Android clipboard.", flush=True)
             subprocess.run(["adb", "shell", "am start -S -W -n io.github.winner798.keyboardpreview/.ImageEditor"], check=True)
             end = time.monotonic() + 80
             while time.monotonic() < end:

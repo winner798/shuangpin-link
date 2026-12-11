@@ -308,6 +308,17 @@ internal static class Program
         await SendChord(window, editor, Keys.Space);
         await WaitFor(() => editor.Text == "V2" && !CandidateWindowVisible(),
             $"{name}: Space did not confirm the literal identifier V2 exactly.");
+        editor.Clear();
+        await SendChord(window, editor, Keys.D2);
+        await SendChord(window, editor, Keys.D0);
+        await WaitFor(() => editor.Text == "20" && !CandidateWindowVisible(),
+            $"{name}: Standalone digits did not go directly to the editor.");
+        editor.Clear();
+        await SendChord(window, editor, Keys.ShiftKey, Keys.D2);
+        await WaitFor(CandidateWindowVisible, $"{name}: No email suffix menu after @.");
+        await SendChord(window, editor, Keys.D2);
+        await WaitFor(() => editor.Text == "@qq.com" && !CandidateWindowVisible(),
+            $"{name}: The displayed email suffix could not be chosen with 2.");
         editor.Text = "甲测乙";
         editor.Select(1, 1);
         await SendChord(window, editor, Keys.ControlKey, Keys.X);
@@ -362,6 +373,15 @@ internal static class Program
         await WaitFor(() => editor.Text == "甲你好 乙" && !CandidateWindowVisible(), "Space selected a passive suggestion.");
 
         await OpenSuggestions();
+        Point mouse = editor.PointToScreen(new Point(editor.Width - 10, editor.Height - 10));
+        Cursor.Position = Cursor.Position == mouse ? new Point(mouse.X - 7, mouse.Y) : mouse;
+        await WaitFor(() => editor.Text == committed && editor.SelectionStart == 3 && !CandidateWindowVisible(),
+            "Moving the mouse kept idle suggestions open.");
+        await SendChord(window, editor, Keys.D2);
+        await WaitFor(() => editor.Text == "甲你好2乙" && !CandidateWindowVisible(),
+            "A digit selected a previously dismissed suggestion.");
+
+        await OpenSuggestions();
         Point caret = editor.GetPositionFromCharIndex(3);
         ClickAt(editor.PointToScreen(new Point(caret.X + 1, caret.Y + 2)), editor.Handle);
         await WaitFor(() => editor.Text == committed && !CandidateWindowVisible(), "Clicking inside the editor kept suggestions open.");
@@ -388,10 +408,6 @@ internal static class Program
         ClickFirstCandidate();
         await WaitFor(() => editor.Text == committed && CandidateWindowVisible(),
             "Picking 你好 by mouse did not commit it and offer continuations.");
-        ClickFirstCandidate();
-        await WaitFor(() => editor.Text.StartsWith("甲你好", StringComparison.Ordinal) && editor.Text.EndsWith('乙')
-            && editor.Text.Length > committed.Length && editor.Text[3..^1].All(c => c is >= '\u3400' and <= '\u9fff'),
-            "Clicking a suggested word did not insert it.");
         await SendChord(window, editor, Keys.Escape);
         await WaitFor(() => !CandidateWindowVisible(), "The candidate list remained after Escape.");
         async Task OpenWeather()
@@ -403,10 +419,6 @@ internal static class Program
                 "The installed public lexicon did not offer a weather continuation.");
         }
 
-        await OpenWeather();
-        ClickFirstCandidate();
-        await WaitFor(() => editor.Text == "天气预报", "The first public continuation after 天气 did not insert 预报.");
-        await SendChord(window, editor, Keys.Escape);
         await OpenWeather();
         await SendChord(window, editor, Keys.D1);
         await WaitFor(() => editor.Text == "天气预报", "Top-row 1 did not pick the first visible continuation.");
@@ -435,7 +447,7 @@ internal static class Program
         await WaitFor(() => editor.Text == "天气" && !CandidateWindowVisible(), "Ctrl+2 selected a prediction.");
         editor.Clear();
         Console.WriteLine("Verified numbered prediction picks from both digit rows, unmatched and ordinary digits, and Ctrl+2.");
-        Console.WriteLine("Verified that passive suggestions yield to Space, editor clicks and selection changes, and accept candidate clicks.");
+        Console.WriteLine("Verified that passive suggestions yield to mouse movement, Space, editor clicks and selection changes.");
     }
 
     private static void ClickAt(Point point, nint expectedWindow)

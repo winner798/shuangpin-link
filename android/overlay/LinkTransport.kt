@@ -1,6 +1,7 @@
 package com.osfans.trime.link
 
 import android.content.Context
+import android.content.ClipDescription
 import android.os.UserManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -27,10 +28,17 @@ import javax.net.ssl.HttpsURLConnection
 internal const val CLIP_LIMIT = 64 * 1024
 internal const val DICT_LIMIT = 8 * 1024 * 1024
 internal const val REMOTE_LABEL = "双拼互联 · 远端"
+internal const val CLIPBOARD_RECEIPT = "io.github.winner798.shuangpinlink.RECEIPT"
 private const val KEY_ALIAS = "ime-sync-device-v1"
 
 internal fun encode(data: ByteArray): String = Base64.encodeToString(data, Base64.NO_WRAP)
 internal fun decode(data: String): ByteArray = Base64.decode(data, Base64.NO_WRAP)
+
+internal fun LinkSettings.isClipboardReceipt(description: ClipDescription): Boolean {
+    val id = description.extras?.getString(CLIPBOARD_RECEIPT) ?: return false
+    return description.label?.toString() == REMOTE_LABEL && id == prefs.getString(CLIPBOARD_RECEIPT, null) &&
+        description.timestamp > 0 && description.timestamp == prefs.getLong("historyReceiptTime", 0)
+}
 
 internal object Sealing {
     private fun cipher(mode: Int, key: SecretKey, nonce: ByteArray, kind: String) =

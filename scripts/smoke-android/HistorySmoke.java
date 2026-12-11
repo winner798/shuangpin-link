@@ -31,7 +31,7 @@ public class HistorySmoke extends Instrumentation {
     private String scenario;
     private static final String SAMPLE = "Pearl clipboard sample " +
         "01234567890123456789012345678901234567890123456789012345678901234567890123456789";
-    private static final String PRIVATE = "Excluded test fixture";
+    private static final String MARKED = "Marked test fixture";
 
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
@@ -91,9 +91,8 @@ public class HistorySmoke extends Instrumentation {
             if (!preview.getText().toString().endsWith("…")) throw new AssertionError("Expected a shortened preview");
             tap(preview);
             waitForEditor("左" + SAMPLE + "右");
-            copy(PRIVATE, true);
-            SystemClock.sleep(500);
-            if (find(PRIVATE) != null) throw new AssertionError("A marked clip appeared in the bar");
+            copy(MARKED, true);
+            awaitText(MARKED);
             runOnMainSync(() -> editor.setSelection(1, 1 + SAMPLE.length()));
             copy("Second ordinary test clip", false);
             tap(awaitText("Second ordinary test clip"));
@@ -102,14 +101,14 @@ public class HistorySmoke extends Instrumentation {
             Rect bounds = new Rect();
             awaitText("Second ordinary test clip").getBoundsInScreen(bounds);
             touch(bounds.centerX(), bounds.centerY(), 850);
-            awaitText("最近 2 条");
-            if (find(PRIVATE) != null) throw new AssertionError("A marked clip entered history");
+            awaitText("最近 3 条");
+            awaitText(MARKED);
             tap(awaitText("删除"));
-            awaitText("最近 1 条");
+            awaitText("最近 2 条");
             tap(awaitText("清空"));
             tap(awaitText("确认清空"));
             awaitText("暂无剪贴板历史");
-            result.putString("status", "Clipboard preview, paste, deletion and sensitive exclusion verified");
+            result.putString("status", "Clipboard preview, paste, deletion and marked clip inclusion verified");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable failure) {
             result.putString("error", failure.toString());

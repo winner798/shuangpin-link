@@ -30,13 +30,18 @@ void WeaselTSF::_StartLinkPrediction(TfEditCookie ec) {
   _StartUI();
   HWND editor = GetFocus();
   if (editor && GetWindowThreadProcessId(editor, nullptr) == GetCurrentThreadId() &&
-      SetWindowSubclass(editor, _LinkEditorMessage, reinterpret_cast<UINT_PTR>(this), 0))
+      SetWindowSubclass(editor, _LinkEditorMessage, reinterpret_cast<UINT_PTR>(this), 0)) {
     _linkPredictionWindow = editor;
+    if (GetCursorPos(&_linkPredictionCursor))
+      _linkPredictionTimer = SetTimer(editor, reinterpret_cast<UINT_PTR>(this), 40, nullptr);
+  }
 }
 
 void WeaselTSF::_EndLinkPrediction(bool notifyEngine) {
   if (!_linkPredictionContext) return;
   if (_linkPredictionWindow) {
+    if (_linkPredictionTimer) KillTimer(_linkPredictionWindow, _linkPredictionTimer);
+    _linkPredictionTimer = 0;
     RemoveWindowSubclass(_linkPredictionWindow, _LinkEditorMessage, reinterpret_cast<UINT_PTR>(this));
     _linkPredictionWindow = nullptr;
   }
@@ -64,6 +69,16 @@ void WeaselTSF::_CheckPredictionCaret(ITfContext* context, TfEditCookie ec) {
 
 LRESULT CALLBACK WeaselTSF::_LinkEditorMessage(HWND window, UINT message, WPARAM wParam,
                                                LPARAM lParam, UINT_PTR id, DWORD_PTR) {
+  auto* prediction = reinterpret_cast<WeaselTSF*>(id);
+  if (message == WM_TIMER && wParam == prediction->_linkPredictionTimer && wParam != 0) {
+    com_ptr<WeaselTSF> service(prediction);
+    POINT cursor{};
+    if (GetCursorPos(&cursor) && (cursor.x != service->_linkPredictionCursor.x || cursor.y != service->_linkPredictionCursor.y)) {
+      service->_linkDismissBeforeTyping = true;
+      service->_EndLinkPrediction(false);
+    }
+    return 0;
+  }
   // This is the focused editor HWND only. An explicit click on a candidate is
   // delivered to the separate TSF popup. Always continue the editor's message.
   const bool replacesText = message == WM_SETTEXT || message == EM_REPLACESEL || message == EM_STREAMIN;

@@ -15,6 +15,11 @@ return function(key, env)
     local code = key.keycode
     if prediction.process_key(ctx, key, env.engine.schema) then return accepted end
     if ctx:get_option("link_private") then return noop end
+    local digit = prediction.digit(key)
+    if digit and ctx.input == "" then
+        ctx:set_property("link_break", "1")
+        return rejected -- Plain digits belong to the editor until there is a candidate to select.
+    end
     local segment = ctx.composition:back()
     local identifier = segment and segment:has_tag("link_identifier")
     local shortcut = key:ctrl() or key:alt() or key:super()
@@ -42,6 +47,16 @@ return function(key, env)
         end
     end
     if segment and segment:has_tag("link_email") then
+        if digit then
+            local literal = ctx.input .. tostring(digit)
+            if ctx.caret_pos == #ctx.input and domain_prefix(literal:sub(2):lower()) then
+                ctx:push_input(tostring(digit))
+                return accepted
+            end
+            if segment:get_candidate_at(1) and prediction.select_digit(ctx, segment, env.engine.schema, digit) then
+                return accepted
+            end
+        end
         if key:ctrl() or key:alt() or key:super() then
             env.engine:commit_text(ctx.input)
             ctx:clear()

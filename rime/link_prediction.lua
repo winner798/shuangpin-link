@@ -22,24 +22,32 @@ function prediction.dismiss(ctx)
     return true
 end
 
+function prediction.digit(key)
+    if key:ctrl() or key:alt() or key:super() or key:shift() then return nil end
+    local code = key.keycode
+    if code >= 48 and code <= 57 then return code - 48 end
+    if code >= 0xffb0 and code <= 0xffb9 then return code - 0xffb0 end
+end
+
+function prediction.select_digit(ctx, segment, schema, digit)
+    local slot = (digit + 9) % 10 -- Labels run from 1 to 9, then 0.
+    local size = schema.page_size
+    local index = segment.selected_index - segment.selected_index % size + slot
+    if slot < size and segment:get_candidate_at(index) then
+        ctx:select(index)
+        return true
+    end
+    return false
+end
+
 function prediction.process_key(ctx, key, schema)
     local segment = current_segment(ctx)
     if not segment then return false end
     local code = key.keycode
     local plain = not (key:ctrl() or key:alt() or key:super() or key:shift())
-    if plain and not ctx:get_option("link_private") then
-        local digit
-        if code >= 48 and code <= 57 then digit = code - 48
-        elseif code >= 0xffb0 and code <= 0xffb9 then digit = code - 0xffb0 end
-        if digit then
-            local slot = (digit + 9) % 10 -- Labels run from 1 to 9, then 0.
-            local size = schema.page_size
-            local index = segment.selected_index - segment.selected_index % size + slot
-            if slot < size and segment:get_candidate_at(index) then
-                ctx:select(index)
-                return true
-            end
-        end
+    local digit = prediction.digit(key)
+    if digit and not ctx:get_option("link_private") and prediction.select_digit(ctx, segment, schema, digit) then
+        return true
     end
     if plain and code >= 97 and code <= 122 then
         -- The same key will start a fresh spelling. Remove the placeholder without

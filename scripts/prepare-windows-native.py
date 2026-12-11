@@ -138,6 +138,8 @@ def add_passive_predictions(source, native):
   com_ptr<ITfContext> _linkPredictionContext;
   com_ptr<ITfRange> _linkPredictionAnchor;
   HWND _linkPredictionWindow = nullptr;
+  POINT _linkPredictionCursor{};
+  UINT_PTR _linkPredictionTimer = 0;
   void _StartLinkPrediction(TfEditCookie ec);
   void _EndLinkPrediction(bool notifyEngine);
   void _CheckPredictionCaret(ITfContext* context, TfEditCookie ec);
@@ -174,7 +176,7 @@ def add_passive_predictions(source, native):
 def bypass_editor_shortcuts(source):
     tsf = source / 'WeaselTSF'
     events = tsf / 'KeyEventSink.cpp'
-    replace(tsf / 'WeaselTSF.h', '  HWND _linkPredictionWindow = nullptr;', '''  HWND _linkPredictionWindow = nullptr;
+    replace(tsf / 'WeaselTSF.h', '  UINT_PTR _linkPredictionTimer = 0;', '''  UINT_PTR _linkPredictionTimer = 0;
   bool _linkDismissBeforeTyping = false;
   bool _PassEditorShortcut(WPARAM key, BOOL* eaten);''')
     replace(events, 'static weasel::KeyEvent prevKeyEvent;', '''bool WeaselTSF::_PassEditorShortcut(WPARAM key, BOOL* eaten) {

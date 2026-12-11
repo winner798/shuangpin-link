@@ -423,6 +423,11 @@ def run_suite(user):
             type_code("@g")
             assert menu()[:2] == ["@g", "@gmail.com"], menu()
             assert key(0xff09) and commit() == "@gmail.com"
+            for selector in (ord("2"), 0xffb2):
+                type_code("@g")
+                assert key(selector) and commit() == "@gmail.com" and not menu()
+            for digit in (ord("0"), ord("2"), 0xffb9):
+                assert not key(digit) and not commit() and not menu()
         assert type_code("@16")[0:2] == ["@16", "@163.com"]
         assert key(32)
         assert commit() == "@16 "
