@@ -99,6 +99,19 @@ internal static class ImageNetworkFixture
             await Task.Delay(100, token);
         }
         Console.WriteLine("Installed Windows tray uploaded a copied multi-block PNG and received a peer JPEG through the authenticated TLS relay.");
+
+        const string copiedText = "First copied item\nSecond copied item";
+        string clipId = Guid.NewGuid().ToString("N");
+        long copiedAt = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), sentAt + 1);
+        var envelope = ClipboardWire.Seal(pair.Key, ClipboardWire.Peer, clipId, copiedAt, Encoding.UTF8.GetBytes(copiedText));
+        await peer.Send<object>(HttpMethod.Put, "clip", token, new { id = clipId, sentAt = copiedAt, envelope }, "v2");
+        while (true)
+        {
+            try { if (Clipboard.GetText() == copiedText) break; }
+            catch (ExternalException) { }
+            await Task.Delay(100, token);
+        }
+        Console.WriteLine("Installed Windows tray placed both copied text items on the system clipboard.");
     }
 
     private delegate bool EnumCallback(nint handle, nint data);
