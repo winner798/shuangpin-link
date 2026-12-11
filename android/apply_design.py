@@ -217,14 +217,6 @@ def apply_design(src, assets):
             }
         }""")
 
-    # The compact list starts at global index zero. Number only slots selectable
-    # on the highlighted page. The popup already carries the engine's page labels.
-    schema = java / "core/RimeSchema.kt"
-    apply_edit(schema, "    val alphabet: String", "    val pageSize: Int\n    val alphabet: String")
-    apply_edit(schema, '            alphabet = it.getString("speller/alphabet") ?: ""',
-               '            pageSize = it.getInt("menu/page_size")\n'
-               '                ?: RimeConfig.openConfig("default").use { defaults -> defaults.getInt("menu/page_size") } ?: 5\n'
-               '            alphabet = it.getString("speller/alphabet") ?: ""')
     engine = java / "core/Rime.kt"
     api = java / "core/RimeApi.kt"
     apply_edit(api, "    val hasMenu: Boolean", "    val hasLinkPrediction: Boolean\n\n    val hasMenu: Boolean")
@@ -236,28 +228,14 @@ def apply_design(src, assets):
     emit_candidates = "        when (val candidates = response.candidates) {"
     apply_edit(engine, emit_candidates, """        hasLinkPrediction = response.candidates.candidates.isNotEmpty() && getRimeRawInput().isEmpty()
 """ + emit_candidates)
-    emit_bulk = "            is Candidates.Bulk -> handleRimeMessage(9, arrayOf(candidates))"
-    apply_edit(engine, emit_bulk, """            is Candidates.Bulk -> {
-                val pageSize = schemaCached.pageSize
-                if (hasLinkPrediction && pageSize > 0) {
-                    val items = candidates.candidates
-                    val first = candidates.highlighted.coerceAtLeast(0) / pageSize * pageSize
-                    for (slot in 0 until minOf(pageSize, 10, items.size - first)) {
-                        val index = first + slot
-                        items[index] = items[index].copy(label = ((slot + 1) % 10).toString())
-                    }
-                }
-                handleRimeMessage(9, arrayOf(candidates))
-            }""")
-    candidate_ui = java / "ime/candidates/CandidateItemUi.kt"
-    apply_edit(candidate_ui, "        text.text = item.text", """        text.text = if (item.label.isEmpty()) item.text else {
-            android.text.SpannableString("${item.label} ${item.text}").apply {
-                val end = item.label.length
-                val flag = android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                setSpan(android.text.style.RelativeSizeSpan(0.7f), 0, end, flag)
-                setSpan(android.text.style.ForegroundColorSpan(cColor), 0, end, flag)
-            }
-        }""")
+    popup = java / "ime/candidates/popup/LabeledCandidateItemUi.kt"
+    popup_text = popup.read_text(encoding="utf-8")
+    # Candidate indices remain in Rime; touch targets only render text and comments.
+    popup.write_text("".join(line for line in popup_text.splitlines(keepends=True)
+        if line != '                append(" ")\n' and not any(marker in line for marker in (
+            "val labelSize", "val labelFont", "val labelColor", "val highlightLabelColor", "val labelFg",
+            "inSpanWith(labelFg",
+        ))), encoding="utf-8")
     apply_edit(ime, "    private lateinit var clipboardLink: com.osfans.trime.link.ClipboardLink",
                "    private lateinit var clipboardLink: com.osfans.trime.link.ClipboardLink\n"
                "    internal val linkHistory get() = clipboardLink.history")

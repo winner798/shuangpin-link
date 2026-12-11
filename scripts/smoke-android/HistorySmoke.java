@@ -52,6 +52,7 @@ public class HistorySmoke extends Instrumentation {
             keyboard(true);
             if ("double-pinyin-order".equals(scenario)) {
                 composeSample("ah", "昂");
+                verifyUnnumberedCandidates("昂");
                 AccessibilityNodeInfo phrase = awaitText("安徽");
                 Rect word = new Rect();
                 phrase.getBoundsInScreen(word);
@@ -393,20 +394,18 @@ public class HistorySmoke extends Instrumentation {
 
     private void verifyPredictionDigits() {
         openPrediction();
-        String first = awaitText("1 ").getText().toString().substring(2);
+        verifyUnnumberedCandidates("吗");
         sendKeyDownUpSync(KeyEvent.KEYCODE_1);
-        waitForEditor("AB你好" + first + "CD");
+        waitForNumberToSelectPrediction();
 
         openPrediction();
-        String second = awaitText("2 ").getText().toString().substring(2);
         // W carries the printed 2 on the portrait keyboard.
         touch(165, 1594, 750);
-        waitForEditor("AB你好" + second + "CD");
+        waitForNumberToSelectPrediction();
 
         openPrediction();
-        second = awaitText("2 ").getText().toString().substring(2);
         sendDigitChord(KeyEvent.KEYCODE_NUMPAD_2, KeyEvent.META_NUM_LOCK_ON);
-        waitForEditor("AB你好" + second + "CD");
+        waitForNumberToSelectPrediction();
 
         openPrediction();
         // Both schemes have seven page slots. An unmatched 0 should close this menu.
@@ -431,6 +430,22 @@ public class HistorySmoke extends Instrumentation {
         } finally {
             runOnMainSync(() -> editor.setOnKeyListener(null));
         }
+    }
+
+    private void verifyUnnumberedCandidates(String text) {
+        if (!text.contentEquals(awaitText(text).getText()) || find("1 ") != null || find("2 ") != null)
+            throw new AssertionError("The touch candidate row still displays selection numbers");
+    }
+
+    private void waitForNumberToSelectPrediction() {
+        String[] text = {""};
+        long deadline = SystemClock.uptimeMillis() + 4000;
+        do {
+            runOnMainSync(() -> text[0] = editor.getText().toString());
+            if (text[0].matches("AB你好\\p{IsHan}+CD")) return;
+            SystemClock.sleep(100);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new AssertionError("Digit did not select a continuation: " + text[0]);
     }
 
     private void sendDigitChord(int code, int meta) {
