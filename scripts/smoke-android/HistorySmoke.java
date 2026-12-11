@@ -99,13 +99,20 @@ public class HistorySmoke extends Instrumentation {
             tap(awaitText("Second ordinary test clip"));
             waitForEditor("左Second ordinary test clip右");
             copy("Second ordinary test clip", false);
-            Rect bounds = new Rect();
-            awaitText("Second ordinary test clip").getBoundsInScreen(bounds);
-            touch(bounds.centerX(), bounds.centerY(), 850);
-            awaitText("最近 3 条");
+            AccessibilityNodeInfo historyControl = awaitText("Second ordinary test clip");
+            while (historyControl != null && !historyControl.isLongClickable()) historyControl = historyControl.getParent();
+            if (historyControl == null || !historyControl.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
+                throw new AssertionError("The clipboard preview could not open history");
+            awaitText("最近 ");
+            awaitText("Pearl clipboard sample");
             awaitText(MARKED);
-            tap(awaitText("删除"));
-            awaitText("最近 2 条");
+            AccessibilityNodeInfo latestRow = awaitText("Second ordinary test clip").getParent();
+            AccessibilityNodeInfo delete = latestRow.findAccessibilityNodeInfosByText("删除").get(0);
+            if (!delete.performAction(AccessibilityNodeInfo.ACTION_CLICK)) throw new AssertionError("Could not delete the history item");
+            long deletionDeadline = SystemClock.uptimeMillis() + 4_000;
+            while (find("Second ordinary test clip") != null && SystemClock.uptimeMillis() < deletionDeadline) SystemClock.sleep(100);
+            if (find("Second ordinary test clip") != null) throw new AssertionError("Deleted item remained in clipboard history");
+            awaitText(MARKED);
             tap(awaitText("清空"));
             tap(awaitText("确认清空"));
             awaitText("暂无剪贴板历史");
