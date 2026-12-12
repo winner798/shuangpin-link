@@ -220,7 +220,7 @@ adb exec-out cat /sdcard/shuangpin-editor.xml > "$output/android-editor-english.
 grep -F 'text="the "' "$output/android-editor-english.xml" >/dev/null
 
 adb shell am instrument -w "$preview/.HistorySmoke" | tee "$output/android-clipboard-history.txt"
-grep -F 'Clipboard preview, paste, deletion and marked clip inclusion verified' "$output/android-clipboard-history.txt" >/dev/null
+grep -F 'Clipboard preview, paste, deletion, marked clip and OTP insertion verified' "$output/android-clipboard-history.txt" >/dev/null
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Android image smoke' -addext 'subjectAltName=IP:10.0.2.2' \
     -keyout "$work/key.pem" -out "$work/cert.pem" >/dev/null 2>&1
