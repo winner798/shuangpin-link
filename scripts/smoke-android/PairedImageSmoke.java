@@ -69,6 +69,7 @@ public class PairedImageSmoke extends Instrumentation {
             ui.setServiceInfo(access);
             phase("Pairing written to the installed keyboard");
             boolean tapped=false, copied=false, textCopied=false, delivered=false, previewed=false;
+            boolean webReady=false, webCopied=false;
             String last="";
             long end=SystemClock.uptimeMillis()+110000;
             while(SystemClock.uptimeMillis()<end) {
@@ -81,6 +82,12 @@ public class PairedImageSmoke extends Instrumentation {
                         if (!root.findAccessibilityNodeInfosByText("Synthetic text copied").isEmpty()) {
                             textCopied=true; phase("Source editor copied while the keyboard was hidden");
                         }
+                    }
+                    if (!webReady && !root.findAccessibilityNodeInfosByText("Web button ready").isEmpty()) {
+                        webReady=true; phase("Web button ready");
+                    }
+                    if (!webCopied && !root.findAccessibilityNodeInfosByText("Website copied while hidden").isEmpty()) {
+                        webCopied=true; phase("Website copied while hidden");
                     }
                     if (!delivered && !root.findAccessibilityNodeInfosByText("Desktop reply received while hidden").isEmpty()) {
                         textCopied = delivered = true;

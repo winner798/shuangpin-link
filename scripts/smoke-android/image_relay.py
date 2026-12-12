@@ -84,6 +84,33 @@ def run(work):
             tag = clip_domain + f'\npeer\n{text_clip["id"]}\n{text_clip["sentAt"]}'.encode()
             assert AESGCM(clip_key).decrypt(frame[:12], frame[12:], tag) == b"First copied item\nSecond copied item"
             print("Verified the paired desktop can decrypt both items from the marked Android clipboard.", flush=True)
+            # Exercise a real browser copy event, including retry after a transient relay failure.
+            from server.relay import RequestError
+            original = store.put_clip_v2
+            rejected = set()
+            def reject_once(token, event_id, stamp, envelope):
+                if token == peer and not rejected:
+                    rejected.add(event_id)
+                    raise RequestError(503, "fixture_busy")
+                return original(token, event_id, stamp, envelope)
+            store.put_clip_v2 = reject_once
+            subprocess.run(["adb", "shell", "am start -W --activity-single-top -n io.github.winner798.keyboardpreview/.ImageEditor --ez web true"], check=True)
+            for signal in ("Web button ready", "Website copied while hidden"):
+                end = time.monotonic() + 15
+                while signal not in report():
+                    if time.monotonic() >= end:
+                        raise AssertionError(signal + " absent: " + report())
+                    time.sleep(.15)
+                if signal == "Web button ready":
+                    time.sleep(.35)
+                    subprocess.run(["adb", "shell", "input tap 480 820"], check=True)
+            web_clip = store.get_clip(owner, text_clip["revision"], 10, v2=True)
+            assert web_clip and web_clip["id"] in rejected, "Expected the same authenticated message on retry"
+            frame = base64.b64decode(web_clip["envelope"], validate=True)
+            tag = clip_domain + f'\npeer\n{web_clip["id"]}\n{web_clip["sentAt"]}'.encode()
+            assert AESGCM(clip_key).decrypt(frame[:12], frame[12:], tag) == b"Web copy 0359"
+            print("Desktop decrypted hidden WebView copy after one HTTP 503.", flush=True)
+            text_clip = web_clip
             # Return an independently authenticated desktop copy during the same long poll.
             incoming_id = uuid.uuid4().hex
             incoming_at = max(text_clip["sentAt"] + 1, int(time.time() * 1000))

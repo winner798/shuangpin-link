@@ -52,7 +52,7 @@ internal sealed partial class LinkWindow
                 RestartClipboard();
             }
         }
-        if (message.Msg == 0x031D && !captureQueued && !exiting && !Disposing)
+        if (message.Msg == 0x031D && !captureQueued && PrivateClipboard.Sequence != lastClipboardSequence && !exiting && !Disposing)
         {
             captureQueued = true;
             BeginInvoke(() =>
@@ -132,7 +132,8 @@ internal sealed partial class LinkWindow
         if ((!CanRecordHistory && !send) || !InteractiveDesktop()) return;
         try
         {
-            if (send && session is { ImagesEnabled: true } && await Task.Run(ClipboardImages.HasImageFormat) && generation == localClipboardGeneration && await CaptureNewImage(sequence)) return;
+            if (send && session is { ImagesEnabled: true } && ClipboardImages.HasImageFormat() &&
+                await CaptureNewImage(sequence)) return;
             bool marked = send && session is { SendMarked: true, Paused: false };
             (uint Sequence, string? Text) snapshot;
             for (int attempt = 0; ; attempt++)
@@ -219,7 +220,8 @@ internal sealed partial class LinkWindow
                     syncBaseline = PrivateClipboard.Sequence;
                     clipboardPeerReady = true;
                 }
-                connectionStatus.Text = "已配对 · 加密剪贴板在线";
+                const string online = "已配对 · 加密剪贴板在线";
+                if (connectionStatus.Text != online) connectionStatus.Text = online;
                 if (clip is null) continue;
                 if (clip.Revision <= after) throw new InvalidDataException("中继返回的剪贴板版本无效。");
                 CaptureClipboard();
@@ -275,7 +277,15 @@ internal sealed partial class LinkWindow
             {
                 token.ThrowIfCancellationRequested();
                 if (session is not { Paused: false } current || current.Device != active.Device ||
-                    clip.SentAt <= current.AcceptedClipboardTime || sequence != PrivateClipboard.Sequence || !InteractiveDesktop()) return;
+                    clip.SentAt <= current.AcceptedClipboardTime || sequence != PrivateClipboard.Sequence) return;
+                // A UAC prompt can briefly hide the desktop without a lock notification.
+                // Do not consume the relay revision before the clipboard is writable.
+                if (!InteractiveDesktop())
+                {
+                    if (attempt >= 6) throw new ExternalException();
+                    await Task.Delay(50 << attempt, token);
+                    continue;
+                }
                 try { if (!PrivateClipboard.Write(Handle, sequence, text)) return; }
                 catch (ExternalException) when (attempt < 7)
                 {

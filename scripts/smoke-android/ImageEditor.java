@@ -17,9 +17,31 @@ import java.util.Arrays;
 /** An actual rich-content target. Runs only in the disposable test editor. */
 public class ImageEditor extends Activity {
     private EditText imageInput;
+    private LinearLayout webRoot;
+    private TextView webState;
 
     @Override public void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (intent.getBooleanExtra("web", false) && webRoot != null) {
+            android.webkit.WebView page = new android.webkit.WebView(this);
+            page.getSettings().setBlockNetworkLoads(true);
+            page.getSettings().setAllowFileAccess(false);
+            page.getSettings().setJavaScriptEnabled(true);
+            page.setWebViewClient(new android.webkit.WebViewClient() {
+                @Override public void onPageFinished(android.webkit.WebView view, String url) {
+                    if (!webRoot.getRootWindowInsets().isVisible(WindowInsets.Type.ime()))
+                        webState.setText("Web button ready");
+                }
+            });
+            webRoot.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
+            page.loadDataWithBaseURL("https://example.invalid/", "<html><body style='margin:0'>" +
+                "<button style='width:100%;height:100vh' onclick='copyWeb()'>Copy website</button>" +
+                "<script>document.addEventListener('copy',function(e){" +
+                "e.clipboardData.setData('text/html','<b>Web copy 0359</b>');" +
+                "e.clipboardData.setData('text/plain','Web copy 0359');e.preventDefault();});" +
+                "function copyWeb(){window.getSelection().selectAllChildren(document.querySelector('button'));document.execCommand('copy');}</script></body></html>",
+                "text/html", "UTF-8", null);
+        }
         if (intent.getBooleanExtra("paste", false) && imageInput != null) {
             imageInput.requestFocus();
             getSystemService(InputMethodManager.class).showSoftInput(imageInput, InputMethodManager.SHOW_IMPLICIT);
@@ -64,10 +86,16 @@ public class ImageEditor extends Activity {
         if (getIntent().getBooleanExtra("textOnly", false)) {
             input.setVisibility(View.GONE);
             getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+            webRoot = root;
+            webState = result;
             ClipboardManager manager = getSystemService(ClipboardManager.class);
             manager.addPrimaryClipChangedListener(() -> {
                 if (isFinishing() || isDestroyed() || !hasWindowFocus()) return;
                 ClipData data = manager.getPrimaryClip();
+                if (data != null && data.getItemCount() == 1 &&
+                    "Web copy 0359".contentEquals(String.valueOf(data.getItemAt(0).getText())) &&
+                    !root.getRootWindowInsets().isVisible(WindowInsets.Type.ime()))
+                    result.setText("Website copied while hidden");
                 if (data == null || data.getItemCount() != 1 ||
                     !"Desktop reply fixture".contentEquals(String.valueOf(data.getItemAt(0).getText()))) return;
                 if (root.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) return;

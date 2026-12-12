@@ -7,6 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import android.inputmethodservice.InputMethodService
 import android.os.PowerManager
 import android.provider.Settings
@@ -46,6 +49,7 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
     private val dictionaryLock = Mutex()
     private var dictionaryJob: Job? = null
     private var registered = false
+    private var waitingForUnlock = false
     private var sensitive = false
     private var inputViewActive = false
     private val power = ime.getSystemService(PowerManager::class.java)
@@ -65,14 +69,46 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
     val history = LinkHistory(ime, settings, scope, canObserve)
     val images = LinkImages(ime, settings, scope, canObserve, canReceive, safeFocus)
     private val clipboard = LinkClipboard(ime, settings, scope, history, images, canObserve, safeFocus, canReceive)
+    private var resumeJob: Job? = null
+    private val methodObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            if (!registered) return
+            settings.prefs.edit().putLong("syncAfter", System.currentTimeMillis()).apply()
+            clipboard.stop()
+            resumeWhenReady()
+        }
+    }
+
+    private fun resumeWhenReady() {
+        resumeJob?.cancel()
+        resumeJob = scope.launch {
+            // Device unlock and the IME setting can lag the screen broadcast.
+            for (ms in longArrayOf(0, 80, 240, 700, 2000)) {
+                delay(ms)
+                if (registered && canObserve()) {
+                    windowShown()
+                    return@launch
+                }
+            }
+        }
+    }
+
     private val screenLock = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    resumeJob?.cancel()
                     protectHistory("historyLock", true)
                     clipboard.stop()
                 }
-                Intent.ACTION_USER_PRESENT -> windowShown()
+                Intent.ACTION_USER_UNLOCKED -> {
+                    if (waitingForUnlock) {
+                        ime.unregisterReceiver(this)
+                        waitingForUnlock = false
+                        start()
+                    }
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> resumeWhenReady()
             }
         }
     }
@@ -89,13 +125,25 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
     }
 
     fun start() {
-        if (registered || !settings.unlocked) return
+        if (registered || waitingForUnlock) return
+        if (!settings.unlocked) {
+            waitingForUnlock = true
+            ime.registerReceiver(screenLock, IntentFilter(Intent.ACTION_USER_UNLOCKED))
+            if (!settings.unlocked) return
+            ime.unregisterReceiver(screenLock)
+            waitingForUnlock = false
+        }
         registered = true
-        ime.registerReceiver(screenLock, IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_USER_PRESENT) })
+        ime.registerReceiver(screenLock, IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        })
+        ime.contentResolver.registerContentObserver(
+            Settings.Secure.getUriFor(Settings.Secure.DEFAULT_INPUT_METHOD), false, methodObserver)
         if (keyguard?.isDeviceLocked != false || power?.isInteractive != true) protectHistory("historyLock", true)
         settings.prefs.registerOnSharedPreferenceChangeListener(preferenceListener)
         refreshDictionarySync()
-        clipboard.start()
+        windowShown()
     }
 
     fun editor(info: EditorInfo?) {
@@ -120,10 +168,13 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
     private fun protectHistory(key: String, protected: Boolean) {
         if (!settings.unlocked || settings.prefs.getBoolean(key, false) == protected) return
         // Do not import clipboard items copied while the display was locked.
-        settings.prefs.edit().putBoolean(key, protected).putLong("historyAfter", System.currentTimeMillis()).commit()
+        val now = System.currentTimeMillis()
+        settings.prefs.edit().putBoolean(key, protected).putLong("historyAfter", now)
+            .putLong("syncAfter", now).apply()
     }
 
     fun windowShown() {
+        if (!settings.unlocked) return
         if (keyguard?.isDeviceLocked == false && power?.isInteractive == true) protectHistory("historyLock", false)
         clipboard.start()
     }
@@ -138,7 +189,13 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
         suspendClipboard()
         clipboard.stop()
         dictionaryJob?.cancel()
+        if (waitingForUnlock) {
+            ime.unregisterReceiver(screenLock)
+            waitingForUnlock = false
+        }
         if (registered) {
+            resumeJob?.cancel()
+            ime.contentResolver.unregisterContentObserver(methodObserver)
             ime.unregisterReceiver(screenLock)
             settings.prefs.unregisterOnSharedPreferenceChangeListener(preferenceListener)
             registered = false

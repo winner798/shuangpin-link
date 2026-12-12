@@ -32,7 +32,22 @@ internal class LinkClipboard(
     private val canReceive: () -> Boolean,
 ) {
     private val clipboard = requireNotNull(context.getSystemService(ClipboardManager::class.java))
-    private val changeListener = ClipboardManager.OnPrimaryClipChangedListener { lastCallback = android.os.SystemClock.elapsedRealtime(); capture() }
+    private var retryRead: Job? = null
+    private val changeListener = ClipboardManager.OnPrimaryClipChangedListener {
+        lastCallback = android.os.SystemClock.elapsedRealtime()
+        retryRead?.cancel()
+        val before = capturedAt
+        capture()
+        if (observing && capturedAt == before) {
+            retryRead = scope.launch {
+                for (wait in longArrayOf(40, 120, 350)) {
+                    delay(wait)
+                    capture()
+                    if (capturedAt != before) break
+                }
+            }
+        }
+    }
     private var session: Session? = null
     private var sentAt = 0L
     private var observing = false
@@ -40,7 +55,7 @@ internal class LinkClipboard(
     private var lastCallback = 0L
     private var capturedAt: Long? = null
 
-    private class Session(val pairing: ClipboardPairing, openedAt: Long) {
+    private class Session(val pairing: ClipboardPairing, baseline: Long) {
         val client = LinkHttp(pairing.device.server, pairing.device.token)
         val outbound: SecretKey = ClipboardCodec.deriveKey(pairing.device.key, ClipboardCodec.PEER)
         val inbound: SecretKey = ClipboardCodec.deriveKey(pairing.device.key, ClipboardCodec.OWNER)
@@ -51,14 +66,17 @@ internal class LinkClipboard(
         var lastRequest = 0L
         var refreshJob: Job? = null
         var localChange = 0L
-        var lastClipTimestamp = openedAt
+        var lastClipTimestamp = baseline
+        var pendingTimestamp = 0L
         var pending: ClipboardCodec.Packet? = null
         var sendJob: Job? = null
         var receiveJob: Job? = null
     }
 
+    private var reconnectAfter = 0L
+
     fun start() {
-        if (!canObserve()) {
+        if (!settings.unlocked || !canObserve()) {
             stop()
             return
         }
@@ -72,14 +90,21 @@ internal class LinkClipboard(
                         stop()
                         return@launch
                     }
+                    if (session == null && android.os.SystemClock.elapsedRealtime() >= reconnectAfter &&
+                        settings.prefs.contains("device") && !settings.prefs.getBoolean("paused", false)) {
+                        openSession()
+                    }
                     // A change callback can arrive before Android exposes its payload.
                     capture()
                     if (history.enabled && hasInputFocus()) history.refreshIfExpired()
                 }
             }
         }
-        session?.takeIf(::isAuthorized)?.let { active ->
-            images.start(active.pairing)
+        if (session?.let(::isAuthorized) != true) {
+            stopSession()
+            reconnectAfter = 0L
+            openSession()
+        } else {
             resumeReception()
             capture()
         }
@@ -87,18 +112,32 @@ internal class LinkClipboard(
             capture(currentOnly = true)
             history.refreshOnOpen()
         }
-        if (session?.let(::isAuthorized) == true) return
-        stopSession()
+    }
+
+    private fun openSession() {
+        reconnectAfter = android.os.SystemClock.elapsedRealtime() + 10000
+        if (settings.prefs.getBoolean("paused", false)) return
         val pairing = settings.clipboardPairing() ?: return
         if (!settings.allowsClipboard(pairing.record)) return
-        val active = runCatching { Session(pairing, System.currentTimeMillis()) }.getOrNull() ?: return
+        val prefs = settings.prefs
+        val now = System.currentTimeMillis()
+        // Only resume within the current pairing and unlocked, unpaused interval.
+        if (!prefs.contains("syncAfter")) prefs.edit().putLong("syncAfter", now).apply()
+        val baseline = maxOf(prefs.getLong("syncAfter", now), prefs.getLong("syncSentTime", 0),
+            prefs.getLong("historyReceiptTime", 0), now - ClipboardCodec.MAX_AGE_MS)
+        val active = runCatching { Session(pairing, baseline) }.getOrNull() ?: return
+        sentAt = maxOf(sentAt, prefs.getLong("syncSentStamp", 0))
+        capturedAt = null
         session = active
         images.start(pairing)
         active.sendJob = scope.launch { upload(active) }
+        // Recover a copy that arrived before the listener or while the session was restarting.
+        capture()
         active.receiveJob = scope.launch { receive(active) }
     }
 
     fun stop() {
+        retryRead?.cancel()
         history.hide()
         expiryJob?.cancel()
         expiryJob = null
@@ -128,46 +167,78 @@ internal class LinkClipboard(
         val active = session?.takeIf { !currentOnly && isAuthorized(it) }
         if (active == null && !history.enabled) return
         val description = runCatching { clipboard.primaryClipDescription }.getOrNull()
-        if (active != null) images.changed(description)
-        if (description != null && description.timestamp == capturedAt && !currentOnly) return
+        if (description == null) return
+        if (active != null && description.hasMimeType("image/*")) images.changed(description)
+        if (description.timestamp == capturedAt && !currentOnly) return
+        if (active != null && !description.hasMimeType("image/*")) images.changed(description)
         // Authenticated incoming items are recorded by receivePacket, never by an OS label.
-        if (description != null && settings.isClipboardReceipt(description)) {
+        if (settings.isClipboardReceipt(description)) {
             capturedAt = description.timestamp
             if (currentOnly && !description.hasMimeType("image/*")) history.showRecordedPreview(description.timestamp)
             return
         }
         val canSend = active != null && description != null && description.timestamp > active.lastClipTimestamp
-        if (description == null) return
         val clip = if (history.enabled || canSend) {
             runCatching { clipboard.primaryClip }.getOrNull() ?: return
         } else null
         if (clip != null && clip.description.timestamp != description.timestamp) return
-        if (!currentOnly) capturedAt = description.timestamp
-        if (active != null && canSend) {
-            active.lastClipTimestamp = maxOf(active.lastClipTimestamp, description.timestamp)
-            active.localChange++
-            active.pending = null
+        if (clip == null) {
+            if (!currentOnly) capturedAt = description.timestamp
+            return
         }
-        history.clearPreviewForNewClip(description.timestamp)
-        if (clip == null) return
         if (currentOnly && !history.canImport(description.timestamp)) return
         val parts = StringBuilder()
         for (index in 0 until clip.itemCount) {
             val item = clip.getItemAt(index)
-            val value = item.text ?: item.uri?.takeIf { it.scheme == "https" || it.scheme == "http" }?.toString()
+            val value = item.text?.takeIf { it.isNotEmpty() }
+                ?: item.uri?.takeIf { it.scheme == "https" || it.scheme == "http" }?.toString()
+                ?: item.htmlText?.takeIf { it.length <= CLIP_LIMIT }?.let {
+                    runCatching { android.text.Html.fromHtml(it, android.text.Html.FROM_HTML_MODE_COMPACT).trimEnd() }.getOrNull()
+                }
             if (value.isNullOrEmpty()) continue
             if (parts.isNotEmpty()) parts.append('\n')
-            if (value.length > CLIP_LIMIT - parts.length) return
+            if (value.length > CLIP_LIMIT - parts.length) {
+                if (!currentOnly) capturedAt = description.timestamp
+                return
+            }
             parts.append(value)
         }
-        if (parts.isEmpty()) return
-        val text = parts.toString()
+        if (parts.isEmpty()) {
+            if (!currentOnly && description.hasMimeType("image/*")) {
+                capturedAt = description.timestamp
+                history.clearPreviewForNewClip(description.timestamp)
+                if (active != null && canSend) {
+                    active.localChange++
+                    active.pending = null
+                    active.lastClipTimestamp = description.timestamp
+                }
+            }
+            return
+        }
+        // Windows CF_UNICODETEXT reserves NUL for termination.
+        val text = parts.toString().replace("\u0000", "")
+        if (text.isEmpty()) return
         val bytes = text.toByteArray(Charsets.UTF_8)
-        if (bytes.size > CLIP_LIMIT) return
+        if (bytes.size > CLIP_LIMIT) {
+            bytes.fill(0)
+            if (!currentOnly) capturedAt = description.timestamp
+            return
+        }
+        if (!currentOnly) capturedAt = description.timestamp
+        history.clearPreviewForNewClip(description.timestamp)
         history.accept(text, description.timestamp, fresh = !currentOnly && canSend)
-        if (active == null || !canSend) return
-        sentAt = maxOf(System.currentTimeMillis(), sentAt + 1)
-        if (!ClipboardCodec.isFresh(sentAt)) return
+        if (active == null || !canSend) {
+            bytes.fill(0)
+            return
+        }
+        active.lastClipTimestamp = description.timestamp
+        active.localChange++
+        active.pending = null
+        sentAt = maxOf(System.currentTimeMillis(), sentAt + 1, settings.prefs.getLong("clipboardReceivedAtV2", 0) + 1)
+        if (!ClipboardCodec.isFresh(sentAt)) {
+            bytes.fill(0)
+            return
+        }
         val id = UUID.randomUUID().toString().replace("-", "")
         val stamp = sentAt
         val generation = active.localChange
@@ -178,12 +249,19 @@ internal class LinkClipboard(
             }
             if (generation != active.localChange || !isAuthorized(active) ||
                 stamp <= settings.prefs.getLong("clipboardReceivedAtV2", 0)) return@launch
+            if (encrypted == null) {
+                capturedAt = null
+                active.lastClipTimestamp = description.timestamp - 1
+                return@launch
+            }
+            active.pendingTimestamp = description.timestamp
             active.pending = encrypted
             active.changes.trySend(Unit)
         }
     }
 
     private suspend fun upload(active: Session) {
+        var backoff = 250L
         while (currentCoroutineContext().isActive && isAuthorized(active)) {
             val packet = active.pending
             if (packet == null) {
@@ -195,7 +273,12 @@ internal class LinkClipboard(
                 continue
             }
             try {
+                val timestamp = active.pendingTimestamp
                 active.client.putClipboard(packet, RESPONSE_LIMIT)
+                if (!isAuthorized(active)) return
+                settings.prefs.edit().putLong("syncSentTime", timestamp)
+                    .putLong("syncSentStamp", packet.sentAt).apply()
+                backoff = 250L
                 if (active.pending == packet) active.pending = null
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -204,7 +287,8 @@ internal class LinkClipboard(
                 if (error is LinkHttpError && error.code == 400 && active.pending == packet) active.pending = null
                 if (active.pending == packet) {
                     active.changes.tryReceive()
-                    withTimeoutOrNull(450L) { active.changes.receiveCatching() }
+                    withTimeoutOrNull(backoff) { active.changes.receiveCatching() }
+                    backoff = minOf(4000L, backoff * 2)
                 }
             }
         }
@@ -299,6 +383,7 @@ internal class LinkClipboard(
 
     private fun credentialsRejected(active: Session, error: Exception): Boolean {
         if (error !is LinkHttpError || error.code != 401) return false
+        reconnectAfter = android.os.SystemClock.elapsedRealtime() + 60000
         if (session === active) stopSession()
         return true
     }

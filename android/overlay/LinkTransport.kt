@@ -162,7 +162,7 @@ internal fun localAesKey(alias: String): SecretKey {
 internal class LinkSettings(context: Context) {
     private val app = context.applicationContext
     val unlocked: Boolean get() = app.getSystemService(UserManager::class.java)?.isUserUnlocked == true
-    val prefs get() = app.getSharedPreferences("ime_sync", Context.MODE_PRIVATE)
+    val prefs by lazy { app.getSharedPreferences("ime_sync", Context.MODE_PRIVATE) }
 
     private fun storedDevice() = if (unlocked) prefs.getString("device", null) else null
 
@@ -229,12 +229,14 @@ internal class LinkSettings(context: Context) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, localAesKey(KEY_ALIAS)) }
         val record = encode(cipher.iv + cipher.doFinal(json.toString().toByteArray()))
         check(prefs.edit().remove("dictionaryReceived").remove("dictionarySent").remove("clipboardReceivedAtV2")
+            .putLong("syncAfter", System.currentTimeMillis()).remove("syncSentTime").remove("syncSentStamp")
             .remove("images").remove("imageSent").remove("imagesSince")
             .putBoolean("share", true).putString("device", record).commit())
     }
 
     fun forget() {
         prefs.edit().remove("dictionaryReceived").remove("dictionarySent").remove("clipboardReceivedAtV2")
+            .putLong("syncAfter", System.currentTimeMillis()).remove("syncSentTime").remove("syncSentStamp")
             .remove("images").remove("imageSent").remove("imagesSince").remove("device").apply()
     }
 }

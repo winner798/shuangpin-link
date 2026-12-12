@@ -39,12 +39,13 @@ internal static class ClipboardImages
     const uint Dib = 8, FileDrop = 15, DibV5 = 17;
     const int MaxDibBytes = 128_000_000 + 4096;
     static readonly string[] ImageFormatsOnClipboard = ["PNG", "image/png", "image/jpeg", "JFIF", "image/gif", "GIF", "image/webp", "WebP"];
+    static readonly Lazy<uint[]> ImageFormatIds = new(() =>
+        ImageFormatsOnClipboard.Select(RegisterClipboardFormatW).ToArray());
 
     // Format availability does not request delayed rendering from the owner.
     internal static bool HasImageFormat() =>
         IsClipboardFormatAvailable(FileDrop) || IsClipboardFormatAvailable(Dib) ||
-        IsClipboardFormatAvailable(DibV5) || ImageFormatsOnClipboard.Any(name =>
-            IsClipboardFormatAvailable(RegisterClipboardFormatW(name)));
+        IsClipboardFormatAvailable(DibV5) || ImageFormatIds.Value.Any(IsClipboardFormatAvailable);
 
     internal static ClipboardImageSource? Capture(nint window, uint sequence, bool probeOnly = false, bool sendMarked = false)
     {

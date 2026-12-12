@@ -485,6 +485,7 @@ class LinkActivity : ComponentActivity() {
                             putLong("imagesSince", System.currentTimeMillis())
                             putBoolean("imageDisablePending", !checked)
                         }
+                        if (key == "paused") putLong("syncAfter", System.currentTimeMillis())
                         if (key == "paused" || key == "history") putLong("historyAfter", System.currentTimeMillis())
                     }.apply()
                     if (key == "share") syncAction.isEnabled = checked && settings.device() != null
