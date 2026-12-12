@@ -93,13 +93,46 @@ def apply_design(src, assets):
     image_binding = "com.osfans.trime.link.bindHistoryPreview(this, service) { preview, thumbnail ->"
     if image_binding in input_bar.read_text(encoding="utf-8"):
         apply_edit(input_bar, image_binding, image_binding.replace("this, service", "this, alwaysUi.clipboardUi.suggestionView, service"))
-    apply_edit(input_bar, old_preview,
+    if "preferNewClip = isClipboardFresh" not in input_bar.read_text(encoding="utf-8"):
+        apply_edit(input_bar, old_preview,
                """            com.osfans.trime.link.bindHistoryPreview(this, alwaysUi.clipboardUi.suggestionView, service) { preview, thumbnail ->
                 alwaysUi.clipboardUi.text.text = preview.orEmpty()
                 alwaysUi.clipboardUi.setPreview(thumbnail)
                 isClipboardFresh = !preview.isNullOrEmpty()
                 evalAlwaysUiState()
             }""")
+    # A prediction from the previous editor can arrive after the clipboard preview.
+    # Only yield an idle menu. Once typing begins, subsequent predictions are normal.
+    apply_edit(input_bar, "    private var isClipboardFresh: Boolean = false",
+               "    private var isClipboardFresh: Boolean = false\n    private var preferNewClip = false")
+    apply_edit(input_bar, "                isClipboardFresh = !preview.isNullOrEmpty()",
+               """                isClipboardFresh = !preview.isNullOrEmpty()
+                preferNewClip = isClipboardFresh
+                if (preferNewClip && rime.run { hasLinkPrediction }) {
+                    service.dismissLinkPrediction()
+                    barStateMachine.push(
+                        QuickBarStateMachine.TransitionEvent.CandidatesUpdated,
+                        QuickBarStateMachine.BooleanKey.CandidateEmpty to true,
+                    )
+                }""")
+    apply_edit(input_bar, """    override fun onCandidateListUpdate(data: Candidates.Bulk) {
+        barStateMachine.push(
+            QuickBarStateMachine.TransitionEvent.CandidatesUpdated,
+            QuickBarStateMachine.BooleanKey.CandidateEmpty to data.candidates.isEmpty(),
+        )
+    }""", """    override fun onCandidateListUpdate(data: Candidates.Bulk) {
+        val empty = data.candidates.isEmpty()
+        val passive = !empty && preferNewClip && isClipboardFresh && rime.run { hasLinkPrediction }
+        if (passive) {
+            service.dismissLinkPrediction()
+        } else if (!empty) {
+            preferNewClip = false
+        }
+        barStateMachine.push(
+            QuickBarStateMachine.TransitionEvent.CandidatesUpdated,
+            QuickBarStateMachine.BooleanKey.CandidateEmpty to (empty || passive),
+        )
+    }""")
     old_click = """                    val content = ClipboardHelper.lastBean?.text
                     content?.let { service.commitText(it) }
                     dismissClipboardSuggestion()"""
