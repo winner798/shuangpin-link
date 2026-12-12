@@ -71,6 +71,7 @@ internal sealed partial class LinkWindow
         StyleCheck(sendMarked);
         StyleCheck(syncImages);
         StyleCheck(keepImageMetadata);
+        StyleCheck(directUpdate);
         StyleButton(cancelImage, primary: false);
         StyleButton(retryImage, primary: false);
 
@@ -109,7 +110,7 @@ internal sealed partial class LinkWindow
         updateStatus.ForeColor = Glass.Muted;
         StyleButton(checkUpdate, primary: true);
         StyleButton(cancelUpdate, primary: false);
-        AddCards(updatesPage, Card("软件更新", updateStatus, Actions(checkUpdate, cancelUpdate)));
+        AddCards(updatesPage, Card("软件更新", updateStatus, directUpdate, Actions(checkUpdate, cancelUpdate)));
 
         HookTab(inputTab, inputPage);
         HookTab(interopTab, interopPage);

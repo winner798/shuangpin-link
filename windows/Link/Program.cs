@@ -55,6 +55,7 @@ internal sealed partial class LinkWindow : Form
     readonly CheckBox fuzzy = new GlassCheckBox { AutoSize = true, Text = "模糊拼音（en/eng、in/ing）" };
     readonly CheckBox englishCorrection = new GlassCheckBox { AutoSize = true, Text = "英文自动纠错" };
     const string ImePreferences = @"HKEY_CURRENT_USER\Software\ShuangpinLink\IME";
+    readonly CheckBox directUpdate = new GlassCheckBox { AutoSize = true, Text = "仅更新时直连 GitHub（不使用系统代理）" };
     readonly GlassButton checkUpdate = new() { Text = "检查更新" };
     readonly GlassButton cancelUpdate = new() { Text = "取消更新", Visible = false };
     readonly Label updateStatus = new() { AutoSize = true, Text = $"当前版本 {WindowsUpdate.Current.VersionName}" };
@@ -262,7 +263,8 @@ internal sealed partial class LinkWindow : Form
         WindowsUpdate.CleanPreviousDownloads();
         using var request = new CancellationTokenSource();
         updateRequest = request;
-        checkUpdate.Enabled = false;
+        checkUpdate.Enabled = directUpdate.Enabled = false;
+        bool direct = directUpdate.Checked;
         cancelUpdate.Visible = true;
         string? installer = null;
         bool launched = false;
@@ -270,7 +272,12 @@ internal sealed partial class LinkWindow : Form
         try
         {
             updateStatus.Text = "正在检查更新…";
-            var release = await WindowsUpdate.Check(request.Token);
+            var release = await WindowsUpdate.Check(request.Token, direct, () =>
+            {
+                if (!IsDisposed && !request.IsCancellationRequested)
+                    updateStatus.Text = "正在尝试 GitHub 备用更新入口…";
+            });
+            request.Token.ThrowIfCancellationRequested();
             if (release is null)
             {
                 updateStatus.Text = $"当前版本 {WindowsUpdate.Current.VersionName} 已是最新版本。";
@@ -292,7 +299,7 @@ internal sealed partial class LinkWindow : Form
                     : value.Retrying ? $"下载暂时中断，正在重连。已下载 {amount}"
                     : $"正在下载 {version} · {amount}";
             });
-            installer = await WindowsUpdate.Download(release, request.Token, progress);
+            installer = await WindowsUpdate.Download(release, request.Token, progress, direct);
             downloading = false;
             request.Token.ThrowIfCancellationRequested();
             updateStatus.Text = "安装包校验通过。";
@@ -309,10 +316,25 @@ internal sealed partial class LinkWindow : Form
             using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动更新安装程序。");
             launched = true;
         }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            updateStatus.Text = direct ? "GitHub 请求次数已达上限，请稍后重试。" :
+                "GitHub 请求次数已达上限。可勾选下方直连后重试，或稍后再试。";
+        }
         catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
         { updateStatus.Text = "暂时没有可用的更新包。"; }
-        catch (HttpRequestException)
-        { updateStatus.Text = downloading ? "GitHub 安装包传输失败。再次点「检查更新」可继续下载。" : "暂时无法获取 GitHub 更新信息，请重试。"; }
+        catch (HttpRequestException error)
+        {
+            string reason = error.StatusCode is { } code ? $"GitHub 返回 HTTP {(int)code}" : error.HttpRequestError switch
+            {
+                HttpRequestError.NameResolutionError => "无法解析 GitHub 域名",
+                HttpRequestError.SecureConnectionError => "GitHub 安全连接失败",
+                HttpRequestError.ProxyTunnelError => "无法通过代理连接 GitHub",
+                _ => "GitHub 连接中断"
+            };
+            updateStatus.Text = reason + (downloading ? "。重新检查可继续下载。" :
+                direct ? "。请取消直连或稍后重试。" : "。请检查代理或尝试下方直连选项。");
+        }
         catch (Exception error) when (error is InvalidDataException or JsonException or CryptographicException or FormatException)
         { updateStatus.Text = "更新信息或安装包校验失败。"; }
         catch (OperationCanceledException)
@@ -325,7 +347,7 @@ internal sealed partial class LinkWindow : Form
             updateRequest = null;
             if (!IsDisposed)
             {
-                checkUpdate.Enabled = true;
+                checkUpdate.Enabled = directUpdate.Enabled = true;
                 cancelUpdate.Visible = false;
             }
         }
