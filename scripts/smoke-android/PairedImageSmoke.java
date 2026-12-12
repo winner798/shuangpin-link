@@ -60,9 +60,13 @@ public class PairedImageSmoke extends Instrumentation {
             gcm.init(Cipher.ENCRYPT_MODE,key);
             ByteArrayOutputStream record=new ByteArrayOutputStream();
             record.write(gcm.getIV()); record.write(gcm.doFinal(device.getBytes("UTF-8")));
+            // Mirror LinkSettings.save: a fresh pairing must not import earlier fixture clips.
+            long pairedAt = System.currentTimeMillis();
             getTargetContext().getSharedPreferences("ime_sync", Context.MODE_PRIVATE).edit()
+                .putLong("syncAfter", pairedAt).remove("syncSentTime").remove("syncSentStamp")
+                .remove("clipboardReceivedAtV2").remove("imageSent")
                 .putString("device",Base64.encodeToString(record.toByteArray(),Base64.NO_WRAP))
-                .putLong("imagesSince",System.currentTimeMillis()).putBoolean("images",true).commit();
+                .putLong("imagesSince",pairedAt).putBoolean("images",true).commit();
             UiAutomation ui=getUiAutomation();
             AccessibilityServiceInfo access=ui.getServiceInfo();
             access.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
