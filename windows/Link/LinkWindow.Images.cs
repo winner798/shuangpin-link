@@ -216,21 +216,28 @@ internal sealed partial class LinkWindow
             int count = ImageWire.Count(plain.Length);
             await relay.Send<object>(HttpMethod.Put, FormattableString.Invariant($"image/{id}?sentAt={timestamp}&size={plain.Length}"), token, protocol: "v3");
             created = true;
-            for (int i = 0; i < count; i++)
+            async Task SendBlock(int i)
+            {
+                var packet = await Task.Run(() => new ImageChunk(ImageWire.Seal(device.Key, ClipboardWire.Owner, id, timestamp, plain.Length, i, plain)), token);
+                // Retry a lost acknowledgement with exactly the same ciphertext.
+                for (int attempt = 1; ; attempt++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (PrivateClipboard.Sequence != sequence) return;
+                    try { await relay.Send<object>(HttpMethod.Put, $"image/{id}/{i}", token, packet, "v3"); return; }
+                    catch (Exception error) when (attempt < 3 && !token.IsCancellationRequested &&
+                        (error is OperationCanceledException or IOException or HttpRequestException { StatusCode: null }))
+                    { await Task.Delay(200 * attempt, token); }
+                }
+            }
+            for (int i = 0; i < count; i += 2)
             {
                 token.ThrowIfCancellationRequested();
                 if (PrivateClipboard.Sequence != sequence) return;
                 imageStatus.Text = $"正在发送图片 · {i * 100 / count}%";
-                var packet = await Task.Run(() => new ImageChunk(ImageWire.Seal(device.Key, ClipboardWire.Owner, id, timestamp, plain.Length, i, plain)), token);
-                // Retry a lost acknowledgement using the identical authenticated block.
-                for (int attempt = 1; ; attempt++)
-                {
-                    try { await relay.Send<object>(HttpMethod.Put, $"image/{id}/{i}", token, packet, "v3"); break; }
-                    catch (Exception error) when (attempt < 3 && !token.IsCancellationRequested &&
-                        (error is OperationCanceledException or IOException or HttpRequestException { StatusCode: null }))
-                    { await Task.Delay(500 * attempt, token); }
-                }
+                await Task.WhenAll(SendBlock(i), i + 1 < count ? SendBlock(i + 1) : Task.CompletedTask);
             }
+            if (PrivateClipboard.Sequence != sequence) return;
             completed = true;
             if (!token.IsCancellationRequested) imageStatus.Text = "图片已发送";
         }
@@ -271,13 +278,17 @@ internal sealed partial class LinkWindow
         try
         {
             int count = ImageWire.Count(image.Size);
-            for (int i = 0; i < count; i++)
+            async Task ReceiveBlock(int i)
             {
-                if (!AcceptImage(image) || PrivateClipboard.Sequence != sequence) return;
-                imageStatus.Text = $"正在接收图片 · {i * 100 / count}%";
                 var chunk = await relay.Send<ImageChunk>(HttpMethod.Get, $"image/{image.Id}/{i}", token, protocol: "v3");
                 if (chunk?.Envelope == null) throw new InvalidDataException("图片缺少分块。");
                 await Task.Run(() => ImageWire.Open(key, image.Sender, image.Id, image.SentAt, image.Size, i, chunk.Envelope, bytes), token);
+            }
+            for (int i = 0; i < count; i += 2)
+            {
+                if (!AcceptImage(image) || PrivateClipboard.Sequence != sequence) return;
+                imageStatus.Text = $"正在接收图片 · {i * 100 / count}%";
+                await Task.WhenAll(ReceiveBlock(i), i + 1 < count ? ReceiveBlock(i + 1) : Task.CompletedTask);
             }
             var info = await Task.Run(() => ImageFormats.Inspect(bytes), token);
             dib = await Task.Run(() => ClipboardImages.PasteDib(bytes, info), token);

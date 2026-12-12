@@ -130,6 +130,7 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
 
     fun suspendClipboard() {
         inputViewActive = false
+        clipboard.resumeReception()
         history.hide()
     }
 

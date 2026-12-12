@@ -64,6 +64,18 @@ public class ImageEditor extends Activity {
         if (getIntent().getBooleanExtra("textOnly", false)) {
             input.setVisibility(View.GONE);
             getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+            ClipboardManager manager = getSystemService(ClipboardManager.class);
+            manager.addPrimaryClipChangedListener(() -> {
+                if (isFinishing() || isDestroyed() || !hasWindowFocus()) return;
+                ClipData data = manager.getPrimaryClip();
+                if (data == null || data.getItemCount() != 1 ||
+                    !"Desktop reply fixture".contentEquals(String.valueOf(data.getItemAt(0).getText()))) return;
+                if (root.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) return;
+                result.setText("Desktop reply received while hidden");
+                input.setVisibility(View.VISIBLE);
+                input.requestFocus();
+                input.post(() -> getSystemService(InputMethodManager.class).showSoftInput(input, 0));
+            });
             Button copy = new Button(this);
             copy.setText("Copy synthetic text");
             copy.setOnClickListener(view -> {
@@ -73,6 +85,7 @@ public class ImageEditor extends Activity {
                 clip.addItem(new ClipData.Item("Second copied item"));
                 markSensitive(clip);
                 getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+                copy.setEnabled(false);
                 result.setText("Synthetic text copied");
             });
             root.addView(copy);

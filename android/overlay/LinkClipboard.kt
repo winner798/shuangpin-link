@@ -7,6 +7,9 @@ import android.os.PersistableBundle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
@@ -42,6 +45,11 @@ internal class LinkClipboard(
         val outbound: SecretKey = ClipboardCodec.deriveKey(pairing.device.key, ClipboardCodec.PEER)
         val inbound: SecretKey = ClipboardCodec.deriveKey(pairing.device.key, ClipboardCodec.OWNER)
         val changes = Channel<Unit>(Channel.CONFLATED)
+        val wake = Channel<Unit>(Channel.CONFLATED)
+        val applying = Mutex()
+        var revision = 0L
+        var lastRequest = 0L
+        var refreshJob: Job? = null
         var localChange = 0L
         var lastClipTimestamp = openedAt
         var pending: ClipboardCodec.Packet? = null
@@ -72,6 +80,7 @@ internal class LinkClipboard(
         }
         session?.takeIf(::isAuthorized)?.let { active ->
             images.start(active.pairing)
+            resumeReception()
             capture()
         }
         if (history.enabled && hasInputFocus()) {
@@ -106,6 +115,8 @@ internal class LinkClipboard(
         previous.pending = null
         previous.sendJob?.cancel()
         previous.receiveJob?.cancel()
+        previous.refreshJob?.cancel()
+        previous.wake.close()
         previous.changes.close()
     }
 
@@ -153,7 +164,7 @@ internal class LinkClipboard(
         val text = parts.toString()
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.size > CLIP_LIMIT) return
-        history.accept(text, description.timestamp)
+        history.accept(text, description.timestamp, fresh = !currentOnly && canSend)
         if (active == null || !canSend) return
         sentAt = maxOf(System.currentTimeMillis(), sentAt + 1)
         if (!ClipboardCodec.isFresh(sentAt)) return
@@ -191,41 +202,64 @@ internal class LinkClipboard(
             } catch (error: Exception) {
                 if (credentialsRejected(active, error)) return
                 if (error is LinkHttpError && error.code == 400 && active.pending == packet) active.pending = null
-                delay(1_500)
+                if (active.pending == packet) {
+                    active.changes.tryReceive()
+                    withTimeoutOrNull(450L) { active.changes.receiveCatching() }
+                }
             }
         }
         if (session === active) stopSession()
     }
 
+    fun resumeReception() {
+        val active = session ?: return
+        if (!isAuthorized(active) || !canReceive()) return
+        active.wake.trySend(Unit)
+        // A suspended network connection may still look alive after returning to the editor.
+        if (!hasInputFocus() || active.refreshJob?.isActive == true ||
+            android.os.SystemClock.elapsedRealtime() - active.lastRequest < 3000) return
+        active.refreshJob = scope.launch {
+            try {
+                poll(active, 0)
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (error: Exception) { credentialsRejected(active, error) }
+        }
+    }
+
+    private suspend fun poll(active: Session, wait: Int) {
+        active.lastRequest = android.os.SystemClock.elapsedRealtime()
+        val data = active.client.call("GET", "clip?after=${active.revision}&wait=$wait",
+            responseLimit = RESPONSE_LIMIT, apiVersion = 2) ?: return
+        val next = data.integer("revision") ?: throw java.io.IOException("Invalid revision")
+        active.applying.withLock {
+            if (!isAuthorized(active) || !canReceive() || next <= active.revision) return
+            receivePacket(active, data)
+            active.revision = next
+        }
+    }
+
     private suspend fun receive(active: Session) {
-        var revision = 0L
+        var backoff = 150L
         while (currentCoroutineContext().isActive && isAuthorized(active)) {
             if (!canReceive()) {
-                delay(1_000)
+                withTimeoutOrNull(1000L) { active.wake.receiveCatching() }
                 continue
             }
             try {
-                val data = active.client.call("GET", "clip?after=$revision&wait=20", responseLimit = RESPONSE_LIMIT, apiVersion = 2)
-                if (data == null) {
-                    delay(250)
-                    continue
-                }
-                val nextRevision = data.integer("revision")
-                if (nextRevision == null || nextRevision <= revision) {
-                    delay(250)
-                    continue
-                }
-                if (!canReceive()) continue
-                if (!isAuthorized(active)) break
-                // A local copy during a long poll may precede the remote reply.
-                // Compare authenticated times and protect the write with the current generation.
-                receivePacket(active, data)
-                revision = nextRevision
+                val start = android.os.SystemClock.elapsedRealtime()
+                val previous = active.revision
+                poll(active, 20)
+                // Re-arm immediately on normal long-poll expiry. Guard empty fast responses.
+                if (active.revision == previous && android.os.SystemClock.elapsedRealtime() - start < 100)
+                    delay(150)
+                backoff = 150L
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
                 if (credentialsRejected(active, error)) return
-                delay(1_500)
+                val wait = if (error is LinkHttpError && error.code in 400..499) 3500L else backoff
+                withTimeoutOrNull(wait) { active.wake.receiveCatching() }
+                backoff = minOf(backoff * 2, 3000L)
             }
         }
         if (session === active) stopSession()

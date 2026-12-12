@@ -124,14 +124,14 @@ internal sealed partial class LinkWindow
         if ((!CanRecordHistory && !send) || !InteractiveDesktop()) return;
         try
         {
-            if (send && session is { ImagesEnabled: true } && await CaptureNewImage(sequence)) return;
+            if (send && session is { ImagesEnabled: true } && ClipboardImages.HasImageFormat() && await CaptureNewImage(sequence)) return;
             bool marked = send && session is { SendMarked: true, Paused: false };
             (uint Sequence, string? Text) snapshot;
             for (int attempt = 0; ; attempt++)
             {
                 if (generation != localClipboardGeneration || sequence != PrivateClipboard.Sequence) return;
                 try { snapshot = await Task.Run(() => PrivateClipboard.ReadText(sequence, marked)); break; }
-                catch (ExternalException) when (attempt < 5) { await Task.Delay(50 * (attempt + 1)); }
+                catch (ExternalException) when (attempt < 7) { await Task.Delay(8 << attempt); }
             }
             if ((marked && clipboardLink != link) || generation != localClipboardGeneration || snapshot.Sequence != PrivateClipboard.Sequence ||
                 exiting || IsDisposed || !InteractiveDesktop()) return;
@@ -181,13 +181,22 @@ internal sealed partial class LinkWindow
                 if (clipboardPending == outgoing) clipboardPending = null;
                 if (error.StatusCode != HttpStatusCode.BadRequest) clipboardPeerReady = false;
             }
-            catch (Exception error) when (Retryable(error, token)) { await Task.Delay(1500, token); }
+            catch (Exception error) when (Retryable(error, token))
+            {
+                if (clipboardPending == outgoing)
+                {
+                    clipboardChanged.Wait(0);
+                    int retry = error is HttpRequestException { StatusCode: not null } ? 1500 : 300;
+                    await clipboardChanged.WaitAsync(retry, token);
+                }
+            }
         }
     }
 
     async Task ReceiveClipboard(Relay relay, string key, CancellationToken token)
     {
         long after = 0;
+        int retryMs = 150;
         while (!token.IsCancellationRequested)
         {
             try
@@ -195,6 +204,7 @@ internal sealed partial class LinkWindow
                 int wait = clipboardPeerReady ? 20 : 0;
                 var clip = await relay.Send<Clip>(HttpMethod.Get, $"clip?after={after}&wait={wait}", token, protocol: "v2");
                 token.ThrowIfCancellationRequested();
+                retryMs = 150;
                 if (!clipboardPeerReady)
                 {
                     // A copy made before the relay confirms both devices is a local-only copy.
@@ -237,7 +247,8 @@ internal sealed partial class LinkWindow
                 }
                 connectionStatus.Text = unpaired ? "等待手机配对" : unauthorized ? "设备已解绑，请重新配对。"
                     : "剪贴板暂不可用，正在重试。";
-                await Task.Delay(unpaired ? 5000 : 1500, token);
+                await Task.Delay(unpaired || unauthorized ? 5000 : retryMs, token);
+                retryMs = Math.Min(retryMs * 2, 3000);
             }
         }
     }
@@ -260,7 +271,7 @@ internal sealed partial class LinkWindow
                 try { if (!PrivateClipboard.Write(Handle, sequence, text)) return; }
                 catch (ExternalException) when (attempt < 7)
                 {
-                    await Task.Delay(50 * (attempt + 1), token);
+                    await Task.Delay(8 << attempt, token);
                     continue;
                 }
                 session = current with { AcceptedClipboardTime = clip.SentAt };

@@ -68,7 +68,7 @@ public class PairedImageSmoke extends Instrumentation {
             access.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
             ui.setServiceInfo(access);
             phase("Pairing written to the installed keyboard");
-            boolean tapped=false, copied=false, textCopied=false;
+            boolean tapped=false, copied=false, textCopied=false, delivered=false, previewed=false;
             String last="";
             long end=SystemClock.uptimeMillis()+110000;
             while(SystemClock.uptimeMillis()<end) {
@@ -81,6 +81,15 @@ public class PairedImageSmoke extends Instrumentation {
                         if (!root.findAccessibilityNodeInfosByText("Synthetic text copied").isEmpty()) {
                             textCopied=true; phase("Source editor copied while the keyboard was hidden");
                         }
+                    }
+                    if (!delivered && !root.findAccessibilityNodeInfosByText("Desktop reply received while hidden").isEmpty()) {
+                        textCopied = delivered = true;
+                        phase("Desktop reply reached system clipboard");
+                    }
+                    if (!previewed && window.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+                        !root.findAccessibilityNodeInfosByText("Desktop reply fixture").isEmpty()) {
+                        previewed = true;
+                        phase("Desktop reply preview visible");
                     }
                     if (!copied && !root.findAccessibilityNodeInfosByText("Synthetic image copied").isEmpty()) {
                         copied=true; phase("Source editor copied the synthetic PNG");

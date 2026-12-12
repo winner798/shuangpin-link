@@ -81,6 +81,9 @@ internal sealed class Relay
     HttpRequestMessage CreateRequest(HttpMethod method, string path, string protocol = "v1")
     {
         var request = new HttpRequestMessage(method, new Uri(server, protocol + "/" + path));
+        // Share the TLS connection between long polls and short clipboard writes.
+        request.Version = HttpVersion.Version20;
+        request.VersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
         return request;

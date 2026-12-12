@@ -135,11 +135,15 @@ internal class LinkHistory(
     fun canImport(time: Long): Boolean = enabled &&
         HistorySnapshot.canImport(time, settings.prefs.getLong("historyAfter", 0), System.currentTimeMillis())
 
-    fun accept(text: String, time: Long) {
+    fun accept(text: String, time: Long, fresh: Boolean = true) {
         if (!canImport(time)) return
+        val item = HistoryItem(time, text)
         previewTime = time
+        // New clipboard events can be pasted immediately. A reopened keyboard
+        // must first check the history watermark in case the item was deleted.
+        if (fresh) mutableView.value = mutableView.value.copy(preview = item)
         change { snapshot ->
-            snapshot.record(HistoryItem(time, text), settings.prefs.getLong("historyAfter", 0))
+            snapshot.record(item, settings.prefs.getLong("historyAfter", 0))
         }
     }
 
@@ -173,7 +177,7 @@ internal class LinkHistory(
                         if (clear >= 0 || next != previous) write(next)
                         next
                     }
-                    if (enabled && at == generation) {
+                    if (enabled && at == generation && pending.isEmpty()) {
                         val preview = updated.items.firstOrNull()?.takeIf { it.time == previewTime }
                         mutableView.value = HistoryView(updated.items, preview)
                     }
@@ -181,7 +185,7 @@ internal class LinkHistory(
               } catch (cancel: CancellationException) {
                   throw cancel
               } catch (_: Exception) {
-                  if (at == generation) mutableView.value = HistoryView(error = true)
+                  if (at == generation && enabled) mutableView.value = mutableView.value.copy(error = true)
               }
             }
           } finally {

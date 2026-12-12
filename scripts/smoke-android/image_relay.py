@@ -84,6 +84,21 @@ def run(work):
             tag = clip_domain + f'\npeer\n{text_clip["id"]}\n{text_clip["sentAt"]}'.encode()
             assert AESGCM(clip_key).decrypt(frame[:12], frame[12:], tag) == b"First copied item\nSecond copied item"
             print("Verified the paired desktop can decrypt both items from the marked Android clipboard.", flush=True)
+            # Return an independently authenticated desktop copy during the same long poll.
+            incoming_id = uuid.uuid4().hex
+            incoming_at = max(text_clip["sentAt"] + 1, int(time.time() * 1000))
+            nonce = os.urandom(12)
+            key = HKDF(hashes.SHA256(), 32, clip_domain, b"owner-to-peer").derive(secret)
+            aad_text = clip_domain + f"\nowner\n{incoming_id}\n{incoming_at}".encode()
+            reply = nonce + AESGCM(key).encrypt(nonce, b"Desktop reply fixture", aad_text)
+            start = time.monotonic()
+            store.put_clip_v2(owner, incoming_id, incoming_at, base64.b64encode(reply).decode())
+            for step in ("Desktop reply reached system clipboard", "Desktop reply preview visible"):
+                while step not in report():
+                    if time.monotonic() - start > 20:
+                        raise AssertionError(step + " timed out: " + report())
+                    time.sleep(.1)
+                print(step, "observed by", round(1000 * (time.monotonic() - start)), "ms", flush=True)
             subprocess.run(["adb", "shell", "am start -S -W -n io.github.winner798.keyboardpreview/.ImageEditor"], check=True)
             end = time.monotonic() + 80
             while time.monotonic() < end:

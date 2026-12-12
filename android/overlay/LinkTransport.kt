@@ -202,7 +202,7 @@ internal class LinkSettings(context: Context) {
         id: String, at: Long, allowed: () -> Boolean): ClipDescription? {
         val initial = manager.primaryClipDescription?.timestamp
         repeat(8) { attempt ->
-            if (attempt > 0) kotlinx.coroutines.delay(60L * attempt)
+            if (attempt > 0) kotlinx.coroutines.delay(8L shl (attempt - 1))
             if (!allowed() || !ClipboardCodec.isFresh(at) || prefs.getLong("clipboardReceivedAtV2", 0) != at) return null
             val before = manager.primaryClipDescription
             if (before?.extras?.getString(CLIPBOARD_RECEIPT) == id) return before

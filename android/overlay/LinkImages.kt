@@ -25,6 +25,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -121,6 +123,13 @@ internal class LinkImages(
 
     fun acceptsText(at: Long): Boolean = pairing == null || at > lastLocal
 
+    // At most two authenticated blocks in flight. Each writes a distinct byte range.
+    private suspend fun transferPair(first: Int, count: Int, block: suspend (Int) -> Unit) = coroutineScope {
+        val second = if (first + 1 < count) async { block(first + 1) } else null
+        block(first)
+        second?.await()
+    }
+
     private fun upload(p: ClipboardPairing, uri: Uri, stamp: Long, at: Long = stamp) {
         val current = generation
         val client = LinkHttp(p.device.server, p.device.token)
@@ -143,16 +152,19 @@ internal class LinkImages(
                 val key = ImageWire.key(p.device.key, event.sender)
                 started = true
                 client.call("PUT", "image/$id?sentAt=$at&size=${data.size}", responseLimit = 256, apiVersion = 3)
-                for (i in 0 until event.count) {
+                for (first in 0 until event.count step 2) {
                     if (!allowed(p) || generation != current || !ClipboardCodec.isFresh(stamp)) return@launch
-                    val encrypted = withContext(Dispatchers.Default) { ImageWire.seal(key, event, i, data) }
-                    state.value = ImageStatus("发送图片 ${i * 100 / event.count}% · 点此取消")
-                    try { client.putImageChunk(event, i, encrypted) }
-                    catch (e: java.io.IOException) {
-                        if (e is LinkHttpError && e.code < 500) throw e
-                        delay(500)
-                        if (!allowed(p) || generation != current || !ClipboardCodec.isFresh(stamp)) return@launch
-                        client.putImageChunk(event, i, encrypted)
+                    state.value = ImageStatus("发送图片 ${first * 100 / event.count}% · 点此取消")
+                    transferPair(first, event.count) { i ->
+                        val encrypted = withContext(Dispatchers.Default) { ImageWire.seal(key, event, i, data) }
+                        if (!allowed(p) || generation != current) throw CancellationException()
+                        try { client.putImageChunk(event, i, encrypted) }
+                        catch (e: java.io.IOException) {
+                            if (e is LinkHttpError && e.code < 500) throw e
+                            delay(200)
+                            if (!allowed(p) || generation != current || !ClipboardCodec.isFresh(stamp)) throw CancellationException()
+                            client.putImageChunk(event, i, encrypted)
+                        }
                     }
                 }
                 started = false
@@ -243,11 +255,13 @@ internal class LinkImages(
             try {
                 val bytes = ByteArray(event.size)
                 val key = ImageWire.key(p.device.key, event.sender)
-                for (i in 0 until event.count) {
+                for (first in 0 until event.count step 2) {
                     if (current != generation || !canReceive(p, event)) { reset(); return@launch }
-                    state.value = ImageStatus("接收图片 ${i * 100 / event.count}% · 点此取消")
-                    val body = requireNotNull(client.call("GET", "image/${event.id}/$i", responseLimit = (IMAGE_CHUNK + 30) * 4 / 3 + 96, apiVersion = 3))
-                    withContext(Dispatchers.Default) { ImageWire.open(key, event, i, body.getString("envelope"), bytes) }
+                    state.value = ImageStatus("接收图片 ${first * 100 / event.count}% · 点此取消")
+                    transferPair(first, event.count) { i ->
+                        val body = requireNotNull(client.call("GET", "image/${event.id}/$i", responseLimit = (IMAGE_CHUNK + 30) * 4 / 3 + 96, apiVersion = 3))
+                        withContext(Dispatchers.Default) { ImageWire.open(key, event, i, body.getString("envelope"), bytes) }
+                    }
                 }
                 val image = withContext(Dispatchers.IO) {
                     val info = ImageFormats.inspect(bytes)
