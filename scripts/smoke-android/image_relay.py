@@ -157,6 +157,15 @@ def run(work):
             eid = uuid.uuid4().hex
             stamp = max(event["sentAt"]+1, int(time.time()*1000))
             store.begin_image(owner,eid,stamp,len(plain))
+            reads = set()
+            original_chunk = store.get_image_chunk
+            def record_chunk(token, image_id, index):
+                result = original_chunk(token, image_id, index)
+                if image_id == eid and token == peer:
+                    reads.add(index)
+                    print("Android fetched authenticated return chunk", index, flush=True)
+                return result
+            store.get_image_chunk = record_chunk
             for i in range(2):
                 nonce = os.urandom(12)
                 block = bytes(plain[i*262144:(i+1)*262144])
@@ -169,6 +178,7 @@ def run(work):
                 time.sleep(.7)
                 output = report()
             print(output)
+            assert reads == {0, 1}, "Android missed the return image chunks"
             assert "Paired Android image upload, receive and rich paste verified" in output
         finally:
             server.shutdown()

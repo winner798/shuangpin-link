@@ -69,7 +69,7 @@ public class PairedImageSmoke extends Instrumentation {
             ui.setServiceInfo(access);
             phase("Pairing written to the installed keyboard");
             boolean tapped=false, copied=false, textCopied=false, delivered=false, previewed=false;
-            boolean webReady=false, webCopied=false;
+            boolean webReady=false, webCopied=false, imageKeyboard=false, seenImage=false;
             String last="";
             long end=SystemClock.uptimeMillis()+110000;
             while(SystemClock.uptimeMillis()<end) {
@@ -100,6 +100,12 @@ public class PairedImageSmoke extends Instrumentation {
                     }
                     if (!copied && !root.findAccessibilityNodeInfosByText("Synthetic image copied").isEmpty()) {
                         copied=true; phase("Source editor copied the synthetic PNG");
+                    }
+                    if (copied && !imageKeyboard && window.getType()==AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                        imageKeyboard=true; phase("Image keyboard reopened");
+                    }
+                    if (!seenImage && !root.findAccessibilityNodeInfosByText("Received desktop image in clipboard").isEmpty()) {
+                        seenImage=true; phase("Received desktop image in clipboard");
                     }
                     if (!root.findAccessibilityNodeInfosByText("Verified image pasted").isEmpty()) {
                         output.putString("status","Paired Android image upload, receive and rich paste verified");

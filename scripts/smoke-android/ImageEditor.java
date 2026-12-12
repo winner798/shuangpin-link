@@ -44,7 +44,19 @@ public class ImageEditor extends Activity {
         }
         if (intent.getBooleanExtra("paste", false) && imageInput != null) {
             imageInput.requestFocus();
-            getSystemService(InputMethodManager.class).showSoftInput(imageInput, InputMethodManager.SHOW_IMPLICIT);
+            imageInput.post(new Runnable() {
+                int attempts;
+                @Override public void run() {
+                    if (isFinishing() || isDestroyed() || ++attempts > 25) return;
+                    WindowInsets insets = imageInput.getRootWindowInsets();
+                    if (insets != null && insets.isVisible(WindowInsets.Type.ime())) return;
+                    if (hasWindowFocus()) {
+                        imageInput.requestFocus();
+                        getSystemService(InputMethodManager.class).showSoftInput(imageInput, 0);
+                    }
+                    imageInput.postDelayed(this, 400);
+                }
+            });
         }
     }
 
@@ -121,6 +133,16 @@ public class ImageEditor extends Activity {
         }
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         imageInput = input;
+        ClipboardManager images = getSystemService(ClipboardManager.class);
+        images.addPrimaryClipChangedListener(() -> {
+            if (isFinishing() || isDestroyed() || !hasWindowFocus()) return;
+            ClipData clip = images.getPrimaryClip();
+            if (clip == null || clip.getItemCount() != 1) return;
+            Uri image = clip.getItemAt(0).getUri();
+            if (image != null && "io.github.winner798.shuangpinlink.link-images".equals(image.getAuthority()) &&
+                    !"Verified image pasted".contentEquals(result.getText()))
+                result.setText("Received desktop image in clipboard");
+        });
         input.requestFocus();
         input.post(new Runnable() {
             final long end = SystemClock.uptimeMillis() + 35000;
