@@ -56,8 +56,10 @@ internal fun bindHistoryPreview(view: View, suggestion: View, service: TrimeInpu
                 }.collect { (item, image) ->
                     if (image.label.isNotEmpty()) {
                         update(image.label, image.thumbnail)
+                        suggestion.contentDescription = image.label
                         suggestion.setOnClickListener { if (service.linkImages.view.value === image) service.linkImages.tap() }
                     } else if (item != null) {
+                        suggestion.contentDescription = null
                         val excerpt = item.text.take(80).replace('\n', ' ').replace('\r', ' ')
                         update(if (item.text.length > 80) "${excerpt}…" else excerpt, null)
                         suggestion.setOnClickListener {
@@ -67,6 +69,7 @@ internal fun bindHistoryPreview(view: View, suggestion: View, service: TrimeInpu
                             }
                         }
                     } else {
+                        suggestion.contentDescription = null
                         suggestion.setOnClickListener(null)
                         update(null, null)
                     }
@@ -75,6 +78,7 @@ internal fun bindHistoryPreview(view: View, suggestion: View, service: TrimeInpu
         }
         override fun onViewDetachedFromWindow(v: View) {
             updates?.cancel()
+            suggestion.contentDescription = null
             suggestion.setOnClickListener(null)
             update(null, null)
         }

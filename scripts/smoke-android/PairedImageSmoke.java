@@ -112,7 +112,8 @@ public class PairedImageSmoke extends Instrumentation {
                         finish(Activity.RESULT_OK,output);return;
                     }
                     for (AccessibilityNodeInfo label: root.findAccessibilityNodeInfosByText("图片")) {
-                        String imageStatus=String.valueOf(label.getText());
+                        if (window.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD || !label.isVisibleToUser()) continue;
+                        String imageStatus=String.valueOf(label.getText()!=null ? label.getText() : label.getContentDescription());
                         if (!imageStatus.equals(last)) phase("Image UI " + imageStatus);
                         last=imageStatus;
                         if(tapped || !last.contains("点此粘贴")) continue;

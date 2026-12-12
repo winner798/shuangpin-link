@@ -54,6 +54,7 @@ internal class LinkImages(
     private var retry: (() -> Unit)? = null
     private var ready: ReadyImage? = null
     private var incoming: ImageEvent? = null
+    private var dismissedUri: Uri? = null
     private var lastLocal = 0L
     private var observed = 0L
     private var generation = 0L
@@ -103,11 +104,22 @@ internal class LinkImages(
     fun changed(desc: ClipDescription?) {
         val p = pairing ?: return
         if (!allowed(p)) return
-        if (desc == null || settings.isClipboardReceipt(desc)) return
+        if (desc == null) return
+        if (settings.isClipboardReceipt(desc)) {
+            if (desc.hasMimeType("image/*") && ready == null && transfer?.isActive != true &&
+                state.value.label.isEmpty() && safePaste()) restorePreview(p, desc)
+            return
+        }
         if (observed == desc.timestamp) return
         val image = desc.hasMimeType("image/*") && ClipboardCodec.isFresh(desc.timestamp)
         val clip = if (image) runCatching { clipboard.primaryClip }.getOrNull() ?: return else null
         if (clip != null && clip.description.timestamp != desc.timestamp) return
+        // A provider callback can precede the preference write for this receipt.
+        // Never cancel our own authenticated download on that callback.
+        val localUri = clip?.takeIf { it.itemCount == 1 }?.getItemAt(0)?.uri
+        if (localUri != null && localUri.authority == "${ime.packageName}.link-images" &&
+            (localUri == ready?.uri || incoming?.let { desc.extras?.getString(CLIPBOARD_RECEIPT) == it.id } == true)) return
+        dismissedUri = null
         reset()
         observed = desc.timestamp
         lastLocal = desc.timestamp
@@ -317,7 +329,8 @@ internal class LinkImages(
     private fun restorePreview(p: ClipboardPairing, desc: ClipDescription) {
         if (!desc.hasMimeType("image/*") || !settings.isClipboardReceipt(desc)) return
         val uri = clipboard.primaryClip?.getItemAt(0)?.uri ?: return
-        if (uri.authority != "${ime.packageName}.link-images") return
+        if (uri.authority != "${ime.packageName}.link-images" || uri == dismissedUri ||
+            !ClipboardCodec.isFresh(settings.prefs.getLong("clipboardReceivedAtV2", 0))) return
         transfer = scope.launch {
             val image = withContext(Dispatchers.IO) {
                 runCatching {
@@ -356,6 +369,7 @@ internal class LinkImages(
 
     fun dismiss(): Boolean {
         if (state.value.label.isBlank()) return false
+        dismissedUri = ready?.uri
         reset()
         return true
     }

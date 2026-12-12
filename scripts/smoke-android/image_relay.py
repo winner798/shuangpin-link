@@ -178,6 +178,11 @@ def run(work):
                 time.sleep(.7)
                 output = report()
             print(output)
+            if "Paired Android image upload, receive and rich paste verified" not in output:
+                # Disposable synthetic editor only. Save the IME state if the paste target is missing.
+                with (Path("dist/android-ui") / "image-failure.png").open("wb") as screen:
+                    subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=screen, timeout=6)
+                print(subprocess.run(["adb", "shell", "dumpsys input_method | grep -E 'mInputShown|mShowRequested|mIsInputViewShown'"], capture_output=True, text=True).stdout)
             assert reads == {0, 1}, "Android missed the return image chunks"
             assert "Paired Android image upload, receive and rich paste verified" in output
         finally:
