@@ -68,6 +68,7 @@ internal sealed partial class LinkWindow
         StyleCheck(share);
         StyleCheck(pause);
         StyleCheck(recordHistory);
+        StyleCheck(sendMarked);
         StyleCheck(syncImages);
         StyleCheck(keepImageMetadata);
         StyleButton(cancelImage, primary: false);
@@ -96,9 +97,9 @@ internal sealed partial class LinkWindow
         connectionStatus.ForeColor = Glass.AccentText;
         AddCards(interopPage,
             Card("连接服务器", connectionStatus, Copy("服务器地址"), Input(server, "服务器地址"),
-                Copy("服务器启用码"), Input(setupCode, "服务器启用码"), Actions(ActionButton("启用或恢复", Connect, primary: true))),
-            Card("手机配对", Actions(ActionButton("显示配对码", Invite, primary: true), ActionButton("解除手机配对", ResetPeer)), qrBox),
-            Card("剪贴板", Copy("配对后自动加密收发纯文字。带系统隐私标记的内容会被跳过。"), pause, recordHistory,
+                Copy("首次启用码或一次性恢复码"), Input(setupCode, "启用码或恢复码"), Actions(ActionButton("首次启用", () => Connect(false), primary: true), ActionButton("恢复设备", () => Connect(true)))),
+            Card("手机配对", Actions(ActionButton("查看设备", ShowDevices)), Actions(ActionButton("显示配对码", Invite, primary: true), ActionButton("解除手机配对", ResetPeer)), qrBox),
+            Card("剪贴板", Copy("配对后自动加密收发纯文字。手机端包含带隐私标记的内容。"), pause, sendMarked, recordHistory,
                 Copy("本机加密保存最近 7 天、最多 50 条。暂停同步时也会暂停收录。"),
                 Actions(ActionButton("查看剪贴板历史", ShowHistory))),
             Card("图片互传", syncImages, Copy("两端开启后，复制 PNG、JPEG、GIF、WebP 或截图即可传送。每张最多 8 MiB。"),

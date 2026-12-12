@@ -260,9 +260,10 @@ internal class LinkImages(
                 clip.description.extras = PersistableBundle().apply {
                     putString(CLIPBOARD_RECEIPT, event.id)
                 }
-                clipboard.setPrimaryClip(clip)
-                val desc = clipboard.primaryClipDescription
-                if (desc?.extras?.getString(CLIPBOARD_RECEIPT) == event.id) settings.prefs.edit().putString(CLIPBOARD_RECEIPT, event.id)
+                val desc = settings.placeClip(clipboard, clip, event.id, event.at) {
+                    current == generation && allowed(p) && safe()
+                } ?: run { reset(); return@launch }
+                settings.prefs.edit().putString(CLIPBOARD_RECEIPT, event.id)
                     .putLong("historyReceiptTime", desc.timestamp).apply()
                 preview(image)
             } catch (c: CancellationException) { throw c }

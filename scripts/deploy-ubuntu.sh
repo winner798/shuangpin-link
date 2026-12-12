@@ -135,6 +135,7 @@ else
     first_service=1
 fi
 install -d -m 0755 /opt/shuangpin-link
+install -m 0644 "$source_dir/issue-recovery.py" /opt/shuangpin-link/issue-recovery.py
 install -m 0644 "$source_dir/relay.py" /opt/shuangpin-link/relay.py
 install -m 0644 "$source_dir/shuangpin-link.service" /etc/systemd/system/"$relay_service"
 systemctl daemon-reload

@@ -125,14 +125,15 @@ internal sealed partial class LinkWindow
         try
         {
             if (send && session is { ImagesEnabled: true } && await CaptureNewImage(sequence)) return;
+            bool marked = send && session is { SendMarked: true, Paused: false };
             (uint Sequence, string? Text) snapshot;
             for (int attempt = 0; ; attempt++)
             {
                 if (generation != localClipboardGeneration || sequence != PrivateClipboard.Sequence) return;
-                try { snapshot = await Task.Run(() => PrivateClipboard.ReadText(sequence)); break; }
+                try { snapshot = await Task.Run(() => PrivateClipboard.ReadText(sequence, marked)); break; }
                 catch (ExternalException) when (attempt < 5) { await Task.Delay(50 * (attempt + 1)); }
             }
-            if (generation != localClipboardGeneration || snapshot.Sequence != PrivateClipboard.Sequence ||
+            if ((marked && clipboardLink != link) || generation != localClipboardGeneration || snapshot.Sequence != PrivateClipboard.Sequence ||
                 exiting || IsDisposed || !InteractiveDesktop()) return;
             sequence = lastClipboardSequence = snapshot.Sequence;
             if (snapshot.Text is not { Length: > 0 } text || ClipEncoding.GetByteCount(text) > ClipboardWire.TextLimit) return;
@@ -204,12 +205,24 @@ internal sealed partial class LinkWindow
                 connectionStatus.Text = "已配对 · 加密剪贴板在线";
                 if (clip is null) continue;
                 if (clip.Revision <= after) throw new InvalidDataException("中继返回的剪贴板版本无效。");
-                after = clip.Revision;
                 CaptureClipboard();
-                if (clip.Envelope is null || session == null || clip.SentAt <= session.AcceptedClipboardTime) continue;
-                if (session.ImagesEnabled ? clip.SentAt <= lastLocalClipboardAt
-                    : clipboardPending != null || localChange != localClipboardGeneration) continue;
-                await ApplyAuthenticatedClipboard(key, clip, PrivateClipboard.Sequence, token);
+                if (clip.Envelope != null && session != null && clip.SentAt > session.AcceptedClipboardTime &&
+                    clip.SentAt > lastLocalClipboardAt && clipboardPending == null && localChange == localClipboardGeneration)
+                {
+                    try { await ApplyAuthenticatedClipboard(key, clip, PrivateClipboard.Sequence, token); }
+                    catch (ExternalException)
+                    {
+                        connectionStatus.Text = "剪贴板正忙，稍后重试";
+                        await Task.Delay(750, token);
+                        continue;
+                    }
+                    catch (Exception ex) when (ex is CryptographicException or InvalidDataException or FormatException)
+                    {
+                        after = clip.Revision; // Do not poll a rejected envelope indefinitely.
+                        throw;
+                    }
+                }
+                after = clip.Revision;
             }
             catch (Exception error) when (Retryable(error, token))
             {

@@ -15,7 +15,7 @@ internal sealed record Snapshot(string Sender, long Version, string Envelope);
 internal sealed record Pairing(int V, string Server, string Invite, string Key);
 internal sealed record Session(string Server, Device Device, string Key,
     bool Paused = false, bool ShareDictionary = true, long DownloadedDictionary = 0,
-    string? UploadedDictionary = null, long AcceptedClipboardTime = 0, bool ImagesEnabled = false, bool PreserveImageMetadata = false);
+    string? UploadedDictionary = null, long AcceptedClipboardTime = 0, bool ImagesEnabled = false, bool PreserveImageMetadata = false, bool SendMarked = false);
 
 internal sealed class Relay
 {

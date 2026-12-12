@@ -67,11 +67,16 @@ class Store:
         self.filename = filename
         self.setup_hash = setup_hash
         self.changed = threading.Condition()
+        self.activity_lock = threading.Lock()
+        self.activity = {}
         with self.database() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS device (
                     id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL,
                     role TEXT UNIQUE NOT NULL CHECK (role IN ('owner', 'peer'))
+                );
+                CREATE TABLE IF NOT EXISTS recovery (
+                    slot INTEGER PRIMARY KEY CHECK (slot = 1), token TEXT NOT NULL, expiry INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS invite (token TEXT PRIMARY KEY, expiry INTEGER);
                 CREATE TABLE IF NOT EXISTS clipboard (
@@ -131,12 +136,26 @@ class Store:
         finally:
             db.close()
 
-    @staticmethod
-    def identify(db, token):
+    def identify(self, db, token):
         row = db.execute("SELECT id, role FROM device WHERE token = ?", (digest(token),)).fetchone()
         if row is None:
             raise RequestError(401, "invalid_credential")
+        with self.activity_lock:
+            self.activity[row["role"]] = (row["id"], epoch_ms())
         return row
+
+    def devices(self, token):
+        with self.database() as db:
+            if self.identify(db, token)["role"] != "owner":
+                raise RequestError(403, "owner_required")
+            rows = db.execute("SELECT id, role FROM device ORDER BY role").fetchall()
+        with self.activity_lock:
+            result = []
+            for row in rows:
+                active, seen = self.activity.get(row["role"], (None, 0))
+                result.append({"role": row["role"], "suffix": row["id"][-6:],
+                               "seen": seen if active == row["id"] else 0})
+            return result
 
     def paired_role(self, db, token):
         role = self.identify(db, token)["role"]
@@ -186,9 +205,11 @@ class Store:
             self.changed.notify_all()
 
     def recover(self, token):
-        if not hmac.compare_digest(digest(token), self.setup_hash):
-            raise RequestError(401, "invalid_setup_code")
         with self.database(write=True) as db:
+            code = db.execute("SELECT token, expiry FROM recovery WHERE slot=1").fetchone()
+            if not code or code["expiry"] <= epoch_ms() or not hmac.compare_digest(digest(token), code["token"]):
+                raise RequestError(401, "invalid_recovery_code")
+            db.execute("DELETE FROM recovery")
             self.clear_pair(db)
             db.execute("DELETE FROM device")
             result = self.enroll(db, "owner")
@@ -522,6 +543,8 @@ class Handler(BaseHTTPRequestHandler):
         route = self.command, url.path
         if route == ("GET", "/health"):
             return 200, {"status": "ok", "protocol": 1}
+        if route == ("GET", "/v1/devices"):
+            return 200, store.devices(self.token())
         if route == ("POST", "/v1/bootstrap"):
             return 201, store.bootstrap(self.token())
         if route == ("POST", "/v1/invite"):

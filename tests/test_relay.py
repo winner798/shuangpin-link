@@ -49,6 +49,19 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(self.call('POST', '/v1/join', invite['invite'])[0], 401)
         return owner['token'], peer['token']
 
+    def test_devices_owner_only(self):
+        owner, peer = self.pair()
+        self.assertEqual(self.call('GET', '/v1/devices', peer)[0], 403)
+        status, devices = self.call('GET', '/v1/devices', owner)
+        self.assertEqual(status, 200)
+        self.assertEqual([d['role'] for d in devices], ['owner', 'peer'])
+        for d in devices:
+            self.assertEqual(set(d), {'role', 'suffix', 'seen'})
+            self.assertEqual(len(d['suffix']), 6)
+            self.assertGreater(d['seen'], 0)
+        self.call('POST', '/v1/reset-peer', owner)
+        self.assertEqual(len(self.call('GET', '/v1/devices', owner)[1]), 1)
+
     def test_wait_idempotency_filter_and_revocation(self):
         owner, peer = self.pair()
         ciphertext = base64.b64encode(b'x' * 47).decode()
@@ -85,7 +98,17 @@ class RelayTests(unittest.TestCase):
         with self.relay.store.database(write=True) as db:
             db.execute('UPDATE clipboard SET expiry = 0')
         self.assertEqual(self.call('GET', '/v1/clip', peer), (204, None))
-        self.assertEqual(self.call('POST', '/v1/recover', self.setup_code)[0], 201)
+        recovery = credential()
+        with self.relay.store.database(write=True) as db:
+            db.execute('INSERT INTO recovery VALUES(1, ?, 0)', (digest(recovery),))
+        for invalid in (self.setup_code, recovery):
+            self.assertEqual(self.call('POST', '/v1/recover', invalid)[0], 401)
+        with self.relay.store.database(write=True) as db:
+            db.execute('UPDATE recovery SET expiry=9999999999999')
+        self.assertEqual(self.call('POST', '/v1/recover', self.setup_code)[0], 401)
+        self.assertEqual(self.call('GET', '/v1/dictionary', owner)[0], 204)
+        self.assertEqual(self.call('POST', '/v1/recover', recovery)[0], 201)
+        self.assertEqual(self.call('POST', '/v1/recover', recovery)[0], 401)
         self.assertEqual(self.call('GET', '/v1/dictionary', owner)[0], 401)
 
     def test_reset_revokes_pending_clipboard_receive(self):

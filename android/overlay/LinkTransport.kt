@@ -110,7 +110,7 @@ internal class LinkHttp(server: String, private val token: String) {
     private suspend fun exchange(method: String, route: String, responseLimit: Int, apiVersion: Int,
                                  body: (() -> ByteArray)?): JSONObject? = withContext(Dispatchers.IO) {
         val conn = connection(method, route, apiVersion)
-        val cancelConnection = if (apiVersion >= 3) launch(start = CoroutineStart.UNDISPATCHED) {
+        val cancelConnection = if (apiVersion >= 2) launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { conn.disconnect() }
         } else null
         try {
@@ -188,9 +188,33 @@ internal class LinkSettings(context: Context) {
 
     private companion object { val imageAnnouncements = Mutex() }
 
-    fun recordClipboardReceipt(record: String, sentAt: Long): Boolean =
-        allowsClipboard(record) && sentAt > prefs.getLong("clipboardReceivedAtV2", 0) &&
-            prefs.edit().putLong("clipboardReceivedAtV2", sentAt).commit()
+    private val receiptLock = Mutex()
+
+    suspend fun recordClipboardReceipt(record: String, sentAt: Long): Boolean = receiptLock.withLock {
+        withContext(Dispatchers.IO) {
+            allowsClipboard(record) && sentAt > prefs.getLong("clipboardReceivedAtV2", 0) &&
+                prefs.edit().putLong("clipboardReceivedAtV2", sentAt).commit()
+        }
+    }
+
+    // Retry only this authenticated packet. Never roll back the durable replay barrier.
+    suspend fun placeClip(manager: android.content.ClipboardManager, clip: android.content.ClipData,
+        id: String, at: Long, allowed: () -> Boolean): ClipDescription? {
+        val initial = manager.primaryClipDescription?.timestamp
+        repeat(8) { attempt ->
+            if (attempt > 0) kotlinx.coroutines.delay(60L * attempt)
+            if (!allowed() || !ClipboardCodec.isFresh(at) || prefs.getLong("clipboardReceivedAtV2", 0) != at) return null
+            val before = manager.primaryClipDescription
+            if (before?.extras?.getString(CLIPBOARD_RECEIPT) == id) return before
+            if (before?.timestamp != initial || (before != null && !isClipboardReceipt(before) && before.timestamp >= at)) return null
+            val result = runCatching {
+                manager.setPrimaryClip(clip)
+                manager.primaryClipDescription
+            }.getOrNull()
+            if (result?.extras?.getString(CLIPBOARD_RECEIPT) == id) return result
+        }
+        return null
+    }
 
     private fun openDevice(record: String): LinkDevice? = runCatching {
         val data = decode(record)

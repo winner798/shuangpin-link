@@ -78,7 +78,7 @@ internal sealed partial class LinkWindow : Form
         this.startHidden = startHidden;
         try { session = LoadSession(); }
         catch (Exception error) when (error is IOException or CryptographicException or JsonException)
-        { status.Text = "设备设置无法读取，请用服务器启用码恢复。"; }
+        { status.Text = "设备设置无法读取，请用一次性恢复码恢复。"; }
         try
         {
             learningEnabled = RimeFiles.LearningEnabled;
@@ -382,20 +382,15 @@ internal sealed partial class LinkWindow : Form
         finally { dictionaryGate.Release(); }
     }
 
-    async Task Connect()
+    async Task Connect(bool recover)
     {
         string code = setupCode.Text.Trim();
-        if (code.Length != 43) { status.Text = "请输入服务器启用码。"; return; }
+        if (code.Length != 43) { status.Text = "请输入 43 位启用码或恢复码。"; return; }
         string address = server.Text.Trim().TrimEnd('/') + "/";
         var relay = new Relay(address, code);
-        Device? device;
-        try { device = await relay.Send<Device>(HttpMethod.Post, "bootstrap", CancellationToken.None); }
-        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Conflict)
-        {
-            if (MessageBox.Show(this, "恢复会解除已配对设备并清除服务器上的同步数据。继续吗？", Text,
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            device = await relay.Send<Device>(HttpMethod.Post, "recover", CancellationToken.None);
-        }
+        if (recover && MessageBox.Show(this, "恢复会解除所有配对并清除服务器同步数据。确认使用一次性恢复码？", Text,
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        var device = await relay.Send<Device>(HttpMethod.Post, recover ? "recover" : "bootstrap", CancellationToken.None);
         if (device is null) throw new InvalidOperationException();
         link?.Cancel();
         try
@@ -451,6 +446,24 @@ internal sealed partial class LinkWindow : Form
         qr.Image = null;
     }
 
+    sealed record LinkedDevice(string Role, string Suffix, long Seen);
+
+    async Task ShowDevices()
+    {
+        if (session is not { } device) { status.Text = "请先绑定服务器。"; return; }
+        var relay = new Relay(device.Server, device.Device.Token);
+        var devices = await relay.Send<LinkedDevice[]>(HttpMethod.Get, "devices", CancellationToken.None);
+        if (session?.Device != device.Device || devices == null) return;
+        var lines = devices.Take(2).Select(d =>
+        {
+            var whenSeen = d.Seen is > 0 and < 253402300800000
+                ? DateTimeOffset.FromUnixTimeMilliseconds(d.Seen).LocalDateTime.ToString("MM-dd HH:mm:ss")
+                : "本次服务启动后尚未连接";
+            return $"{(d.Role == "owner" ? "电脑" : "手机")} · {d.Suffix}    {whenSeen}";
+        });
+        MessageBox.Show(this, string.Join(Environment.NewLine, lines), "已配对设备 · 最近连接时间");
+    }
+
     async Task ResetPeer()
     {
         if (session is not { } device) return;
@@ -463,7 +476,7 @@ internal sealed partial class LinkWindow : Form
             await StopBeforeAccountChange();
             await relay.Send<object>(HttpMethod.Post, "reset-peer", CancellationToken.None);
             session = session! with { Key = Relay.Encode(RandomNumberGenerator.GetBytes(32)), DownloadedDictionary = 0,
-                UploadedDictionary = null, AcceptedClipboardTime = 0, ImagesEnabled = false };
+                UploadedDictionary = null, AcceptedClipboardTime = 0, ImagesEnabled = false, SendMarked = false };
             SaveSession();
         }
         finally { changingClipboardPair = false; await Restart(); RestartClipboard(); }
@@ -477,6 +490,7 @@ internal sealed partial class LinkWindow : Form
         {
             pause.Checked = device.Paused;
             share.Checked = device.ShareDictionary;
+            sendMarked.Checked = device.SendMarked;
             syncImages.Checked = device.ImagesEnabled;
             keepImageMetadata.Checked = device.PreserveImageMetadata;
         }
@@ -488,6 +502,7 @@ internal sealed partial class LinkWindow : Form
         englishCorrection.Checked = correctionEnabled;
         pause.Enabled = share.Enabled = session is not null;
         syncImages.Enabled = session is { Paused: false };
+        sendMarked.Enabled = session is { Paused: false };
         keepImageMetadata.Enabled = session is { Paused: false, ImagesEnabled: true };
         if (session is not null && server.Text.Length == 0) server.Text = session.Server;
         updating = false;

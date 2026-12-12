@@ -7,6 +7,11 @@ namespace ShuangpinLink;
 internal static class PrivateClipboard
 {
     const string ExclusionFormat = "ExcludeClipboardContentFromMonitorProcessing";
+    const string Receipt = "ShuangpinLink.Received.v1";
+    internal static bool SkipSource(bool sendMarked) =>
+        IsClipboardFormatAvailable(RegisterClipboardFormatW(Receipt)) ||
+        (!sendMarked && new[] { ExclusionFormat, "CanUploadToCloudClipboard", "CanIncludeInClipboardHistory" }
+            .Any(name => IsClipboardFormatAvailable(RegisterClipboardFormatW(name))));
     const uint UnicodeText = 13;
     const uint MoveableMemory = 0x0002;
 
@@ -16,13 +21,12 @@ internal static class PrivateClipboard
         || data.GetDataPresent("CanUploadToCloudClipboard", false)
         || data.GetDataPresent("CanIncludeInClipboardHistory", false);
 
-    internal static (uint Sequence, string? Text) ReadText(uint sequence)
+    internal static (uint Sequence, string? Text) ReadText(uint sequence, bool sendMarked = false)
     {
         if (!OpenClipboard(0)) throw new ExternalException();
         try
         {
-            if (sequence != Sequence || new[] { ExclusionFormat, "CanUploadToCloudClipboard", "CanIncludeInClipboardHistory" }
-                .Any(name => IsClipboardFormatAvailable(RegisterClipboardFormatW(name)))) return (sequence, null);
+            if (sequence != Sequence || SkipSource(sendMarked)) return (sequence, null);
             if (!IsClipboardFormatAvailable(UnicodeText)) return (sequence, null);
             // A delayed format can wait on its owner and advance the sequence when rendered.
             nint memory = GetClipboardData(UnicodeText);
@@ -55,6 +59,7 @@ internal static class PrivateClipboard
 
     internal static bool WriteFormats(nint window, uint sequence, List<(uint Format, byte[] Value)> formats)
     {
+        formats.Insert(0, (RegisterClipboardFormatW(Receipt), [1]));
         formats.Insert(0, (RegisterClipboardFormatW(ExclusionFormat), [1, 0, 0, 0]));
         var handles = new nint[formats.Count];
         try

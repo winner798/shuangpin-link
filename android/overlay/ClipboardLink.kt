@@ -61,9 +61,10 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
             editor != null && editor.inputType != InputType.TYPE_NULL && !sensitiveEditor(editor) &&
             power?.isInteractive == true && keyguard?.isDeviceLocked == false
     }
+    private val canReceive = { canObserve() && (!inputViewActive || safeFocus()) }
     val history = LinkHistory(ime, settings, scope, canObserve)
-    val images = LinkImages(ime, settings, scope, canObserve, safeFocus)
-    private val clipboard = LinkClipboard(ime, settings, scope, history, images, canObserve, safeFocus)
+    val images = LinkImages(ime, settings, scope, canObserve, canReceive)
+    private val clipboard = LinkClipboard(ime, settings, scope, history, images, canObserve, safeFocus, canReceive)
     private val screenLock = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {

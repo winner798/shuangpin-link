@@ -216,12 +216,53 @@ static weasel::KeyEvent prevKeyEvent;''')
     replace(tsf / 'Composition.cpp', '  _EndLinkPrediction(true);\n  m_client.ClearComposition();',
             '  _EndLinkPrediction(true);\n  _linkDismissBeforeTyping = false;\n  m_client.ClearComposition();')
     replace(source / 'WeaselIPC/PipeChannel.cpp', '''  while (_Invalid(pipe = _TryConnect()))
-    ::WaitNamedPipe(name, 500);''', '''  const auto deadline = GetTickCount64() + 500;
+    ::WaitNamedPipe(name, 500);''', '''  const auto deadline = GetTickCount64() + 100;
   while (_Invalid(pipe = _TryConnect())) {
     const auto now = GetTickCount64();
     if (now >= deadline) _ThrowCode(ERROR_SEM_TIMEOUT);
     if (!::WaitNamedPipe(name, static_cast<DWORD>(deadline - now))) _ThrowLastError;
   }''')
+
+
+    bound_pipe_io(source, ROOT / 'windows/Native')
+
+
+def bound_pipe_io(source, native):
+    cpp = source / 'WeaselIPC/PipeChannel.cpp'
+    header = source / 'include/PipeChannel.h'
+    shutil.copyfile(native / 'PipeDeadline.h', cpp.parent / 'PipeDeadline.h')
+    replace(cpp, '#include <PipeChannel.h>', '#include <PipeChannel.h>\n#include "PipeDeadline.h"')
+    replace(cpp, 'OPEN_EXISTING, 0, NULL', 'OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL')
+    replace(cpp, '::WriteFile(pipe, b, s, &lwritten, NULL)', 'LinkTransfer(pipe, true, b, static_cast<DWORD>(s), &lwritten, deadline_)')
+    replace(cpp, '  ::FlushFileBuffers(pipe);', '')
+    for dest, size in [('msg', 'rec_len'), ('buffer.get()', 'buff_size')]:
+        replace(cpp, f'::ReadFile(pipe, {dest}, {size}, &lread, NULL)',
+                f'LinkTransfer(pipe, false, {dest}, static_cast<DWORD>({size}), &lread, deadline_)')
+    replace(header, '  HANDLE hpipe;', '  HANDLE hpipe;\n  ULONGLONG deadline_ = 0, retryAfter_ = 0;')
+    replace(cpp, 'bool PipeChannelBase::_Ensure() {', '''bool PipeChannelBase::_Ensure() {
+  if (GetTickCount64() < retryAfter_) return false;''')
+    replace(header, '''    _Ensure();
+    _Send(hpipe, msg);
+    return _ReceiveResponse();''', '''    if (!_Ensure()) {
+      ClearBufferStream();
+      return {};
+    }
+    deadline_ = GetTickCount64() + 250;
+    try {
+      _Send(hpipe, msg);
+      return _ReceiveResponse();
+    } catch (DWORD error) {
+      ClearBufferStream();
+      _FinalizePipe(hpipe);
+      if (error == ERROR_SEM_TIMEOUT) retryAfter_ = GetTickCount64() + 1000;
+      throw;
+    }''')
+    replace(header, '''    try {
+      _WritePipe(pipe, data_sz, pbuff);
+    } catch (...) {
+      _Reconnect();
+      _WritePipe(pipe, data_sz, pbuff);
+    }''', '    _WritePipe(pipe, data_sz, pbuff);')
 
 
 def write_overlay(source, version, boost):

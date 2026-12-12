@@ -3,7 +3,7 @@
 local db, users = nil, 0
 local MAX_CHOICES, MAX_CHARS, TIMEOUT = 16, 32, 90
 local MAX_CONTEXT_WORDS, MAX_CONTEXT_CHARS = 6, 32
-local MAX_CONTINUATION_WORDS = 3
+local MAX_CONTINUATION_WORDS = 4
 local filter = {}
 local prediction_menu = require("link_prediction")
 local public_words = require("link_public_words")
@@ -21,10 +21,34 @@ local function chinese_word(text)
     return true
 end
 
+-- Bounded write-through cache. Cache the serialized row, never mutable candidate lists.
+local rows, ring, cursor = {}, {}, 1
+local function cache(key, value)
+    if rows[key] == nil then
+        if ring[cursor] then rows[ring[cursor]] = nil end
+        ring[cursor] = key
+        cursor = cursor % 512 + 1
+    end
+    rows[key] = value
+end
+
 local function read_choices(key)
-    local items = {}
-    for word, count in (db:fetch(key) or ""):gmatch("([^:%s]+):(%d+)") do
-        items[#items + 1] = {word = word, count = tonumber(count)}
+    local row = rows[key]
+    if not row then
+        row = db:fetch(key) or ""
+        cache(key, row)
+    end
+    local items, today = {}, math.floor(os.time() / 86400)
+    -- Old profiles have no day field. Age each alternative independently.
+    for word, count, day in row:gmatch("([^:%s]+):(%d+)@?(%d*)") do
+        local seen = math.min(tonumber(day) or today, today)
+        local periods = math.floor((today - seen) / 60)
+        local weight = math.floor(tonumber(count) / 2 ^ periods)
+        if weight > 0 then
+            local i = #items + 1
+            while i > 1 and items[i - 1].count < weight do i = i - 1 end
+            table.insert(items, i, {word = word, count = weight, day = seen + periods * 60})
+        end
     end
     return items
 end
@@ -44,8 +68,15 @@ local function count_choice(key, word)
     -- Preserve room for recently seen alternatives even when the list is full.
     table.insert(items, math.min(at, MAX_CHOICES), {word = word, count = count})
     local parts = {}
-    for i = 1, math.min(#items, MAX_CHOICES) do parts[i] = items[i].word .. ":" .. items[i].count end
-    db:update(key, table.concat(parts, " "))
+    for i = 1, math.min(#items, MAX_CHOICES) do
+        local entry = items[i]
+        parts[i] = entry.word .. ":" .. entry.count .. "@" .. (entry.day or math.floor(os.time() / 86400))
+    end
+    local value = table.concat(parts, " ")
+    if value ~= rows[key] then
+        db:update(key, value)
+        cache(key, value)
+    end
 end
 
 local function reset(env)
@@ -220,7 +251,10 @@ function filter.fini(env)
     env.update:disconnect()
     if env.enabled then
         users = users - 1
-        if users == 0 and db then db:close() db = nil end
+        if users == 0 and db then
+            db:close()
+            db, rows, ring, cursor = nil, {}, {}, 1
+        end
     end
 end
 

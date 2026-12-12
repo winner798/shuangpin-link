@@ -7,6 +7,8 @@ import android.os.PersistableBundle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -24,13 +26,15 @@ internal class LinkClipboard(
     private val images: LinkImages,
     private val canObserve: () -> Boolean,
     private val hasInputFocus: () -> Boolean,
+    private val canReceive: () -> Boolean,
 ) {
     private val clipboard = requireNotNull(context.getSystemService(ClipboardManager::class.java))
-    private val changeListener = ClipboardManager.OnPrimaryClipChangedListener { capture() }
+    private val changeListener = ClipboardManager.OnPrimaryClipChangedListener { lastCallback = android.os.SystemClock.elapsedRealtime(); capture() }
     private var session: Session? = null
     private var sentAt = 0L
     private var observing = false
     private var expiryJob: Job? = null
+    private var lastCallback = 0L
     private var capturedAt: Long? = null
 
     private class Session(val pairing: ClipboardPairing, openedAt: Long) {
@@ -55,7 +59,7 @@ internal class LinkClipboard(
             clipboard.addPrimaryClipChangedListener(changeListener)
             expiryJob = scope.launch {
                 while (isActive) {
-                    delay(1_000)
+                    delay(if (hasInputFocus() || android.os.SystemClock.elapsedRealtime() - lastCallback < 5000) 1000L else 2500L)
                     if (!canObserve()) {
                         stop()
                         return@launch
@@ -154,8 +158,17 @@ internal class LinkClipboard(
         sentAt = maxOf(System.currentTimeMillis(), sentAt + 1)
         if (!ClipboardCodec.isFresh(sentAt)) return
         val id = UUID.randomUUID().toString().replace("-", "")
-        active.pending = runCatching { ClipboardCodec.seal(active.outbound, ClipboardCodec.PEER, id, sentAt, bytes) }.getOrNull()
-        active.changes.trySend(Unit)
+        val stamp = sentAt
+        val generation = active.localChange
+        scope.launch {
+            val encrypted = withContext(Dispatchers.Default) {
+                try { runCatching { ClipboardCodec.seal(active.outbound, ClipboardCodec.PEER, id, stamp, bytes) }.getOrNull() }
+                finally { bytes.fill(0) }
+            }
+            if (generation != active.localChange || !isAuthorized(active)) return@launch
+            active.pending = encrypted
+            active.changes.trySend(Unit)
+        }
     }
 
     private suspend fun upload(active: Session) {
@@ -186,7 +199,7 @@ internal class LinkClipboard(
     private suspend fun receive(active: Session) {
         var revision = 0L
         while (currentCoroutineContext().isActive && isAuthorized(active)) {
-            if (!hasInputFocus()) {
+            if (!canReceive()) {
                 delay(1_000)
                 continue
             }
@@ -202,7 +215,7 @@ internal class LinkClipboard(
                     delay(250)
                     continue
                 }
-                if (!hasInputFocus()) continue
+                if (!canReceive()) continue
                 revision = nextRevision
                 if (localChange != active.localChange || active.pending != null || !isAuthorized(active)) continue
                 receivePacket(active, data)
@@ -216,14 +229,18 @@ internal class LinkClipboard(
         if (session === active) stopSession()
     }
 
-    private fun receivePacket(active: Session, data: JSONObject) {
+    private suspend fun receivePacket(active: Session, data: JSONObject) {
         if (data.opt("sender") != ClipboardCodec.OWNER) return
         val at = data.integer("sentAt") ?: return
         if (!ClipboardCodec.isFresh(at)) return
         val id = data.opt("id") as? String ?: return
         val envelope = data.opt("envelope") as? String ?: return
         val packet = ClipboardCodec.Packet(id, at, envelope)
-        val text = runCatching { ClipboardCodec.open(active.inbound, ClipboardCodec.OWNER, packet) }.getOrNull() ?: return
+        val generation = active.localChange
+        val text = withContext(Dispatchers.Default) {
+            runCatching { ClipboardCodec.open(active.inbound, ClipboardCodec.OWNER, packet) }.getOrNull()
+        } ?: return
+        if (!canReceive() || generation != active.localChange || at <= sentAt) return
         if (text.isEmpty() || !isAuthorized(active) || !ClipboardCodec.isFresh(at) || !images.acceptsText(at)) return
         // Persist the authenticated high-water mark before exposing the data to the OS.
         if (!settings.recordClipboardReceipt(active.pairing.record, at)) return
@@ -232,9 +249,10 @@ internal class LinkClipboard(
         clip.description.extras = PersistableBundle().apply {
             putString(CLIPBOARD_RECEIPT, id)
         }
-        clipboard.setPrimaryClip(clip)
-        val stored = runCatching { clipboard.primaryClipDescription }.getOrNull()
-        val marked = stored?.takeIf { it.label?.toString() == REMOTE_LABEL && it.extras?.getString(CLIPBOARD_RECEIPT) == id }
+        val stored = settings.placeClip(clipboard, clip, id, at) {
+            generation == active.localChange && canReceive() && isAuthorized(active) && images.acceptsText(at)
+        } ?: return
+        val marked = stored.takeIf { it.label?.toString() == REMOTE_LABEL && it.extras?.getString(CLIPBOARD_RECEIPT) == id }
         if (marked != null) {
             settings.prefs.edit().putString(CLIPBOARD_RECEIPT, id).putLong("historyReceiptTime", marked.timestamp).apply()
         }

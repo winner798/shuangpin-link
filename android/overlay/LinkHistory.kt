@@ -147,17 +147,30 @@ internal class LinkHistory(
 
     fun clear() = change(erase = true) { HistorySnapshot(System.currentTimeMillis()) }
 
+    private val pending = ArrayDeque<Pair<Boolean, (HistorySnapshot) -> HistorySnapshot>>()
+    private var draining = false
+
     private fun change(erase: Boolean = false, transform: (HistorySnapshot) -> HistorySnapshot) {
         if (!enabled) return
-        val at = generation
+        pending.addLast(erase to transform)
+        if (draining) return
+        draining = true
         scope.launch {
-            try {
+          try {
+            while (pending.isNotEmpty()) {
+              val at = generation
+              try {
                 lock.withLock {
+                    val batch = pending.toList()
+                    pending.clear()
+                    if (!enabled) return@withLock
+                    val clear = batch.indexOfLast { it.first }
                     val updated = withContext(Dispatchers.IO) {
-                        val previous = if (erase) HistorySnapshot() else read()
+                        val previous = if (clear >= 0) HistorySnapshot() else read()
                         val cutoff = System.currentTimeMillis() - RETENTION
-                        val next = transform(previous.copy(items = previous.items.filter { it.time > cutoff }))
-                        if (erase || next != previous) write(next)
+                        var next = previous.copy(items = previous.items.filter { it.time > cutoff })
+                        for (i in maxOf(0, clear)..batch.lastIndex) next = batch[i].second(next)
+                        if (clear >= 0 || next != previous) write(next)
                         next
                     }
                     if (enabled && at == generation) {
@@ -165,11 +178,16 @@ internal class LinkHistory(
                         mutableView.value = HistoryView(updated.items, preview)
                     }
                 }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                if (at == generation) mutableView.value = HistoryView(error = true)
+              } catch (cancel: CancellationException) {
+                  throw cancel
+              } catch (_: Exception) {
+                  if (at == generation) mutableView.value = HistoryView(error = true)
+              }
             }
+          } finally {
+              draining = false
+              pending.clear()
+          }
         }
     }
 

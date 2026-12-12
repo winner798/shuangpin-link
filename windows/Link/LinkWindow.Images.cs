@@ -27,8 +27,11 @@ internal sealed partial class LinkWindow
 
     long NowMillis() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
+    readonly CheckBox sendMarked = new GlassCheckBox { AutoSize = true, Text = "同步电脑上带隐私标记的内容（可能含密码）" };
+
     void ConfigureImages()
     {
+        sendMarked.CheckedChanged += (_, _) => ChangeImageSettings();
         syncImages.CheckedChanged += (_, _) => ChangeImageSettings();
         keepImageMetadata.CheckedChanged += (_, _) => ChangeImageSettings();
         cancelImage.Click += (_, _) =>
@@ -55,7 +58,7 @@ internal sealed partial class LinkWindow
     void ChangeImageSettings()
     {
         if (updating || session == null) return;
-        session = session with { ImagesEnabled = syncImages.Checked, PreserveImageMetadata = keepImageMetadata.Checked };
+        session = session with { SendMarked = sendMarked.Checked, ImagesEnabled = syncImages.Checked, PreserveImageMetadata = keepImageMetadata.Checked };
         try { SaveSession(); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException)
         { status.Text = "图片设置已在本次运行生效，但暂时无法保存。"; }
@@ -170,7 +173,7 @@ internal sealed partial class LinkWindow
         var link = clipboardLink;
         try
         {
-            var source = await Task.Run(() => ClipboardImages.Capture(0, sequence, probeOnly: true));
+            var source = await Task.Run(() => ClipboardImages.Capture(0, sequence, probeOnly: true, sendMarked: active.SendMarked));
             if (source == null || clipboardLink != link || sequence != PrivateClipboard.Sequence || !InteractiveDesktop()) return false;
             sendingImage?.Cancel();
             retrySequence = null;
@@ -205,7 +208,7 @@ internal sealed partial class LinkWindow
         try
         {
             imageStatus.Text = "正在准备图片";
-            source = await Task.Run(() => ClipboardImages.Capture(0, sequence), token);
+            source = await Task.Run(() => ClipboardImages.Capture(0, sequence, sendMarked: device.SendMarked), token);
             if (source == null) return;
             plain = await Task.Run(() => source.ReadImage(device.PreserveImageMetadata), token);
             token.ThrowIfCancellationRequested();

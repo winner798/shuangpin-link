@@ -40,14 +40,12 @@ internal static class ClipboardImages
     const int MaxDibBytes = 128_000_000 + 4096;
     static readonly string[] ImageFormatsOnClipboard = ["PNG", "image/png", "image/jpeg", "JFIF", "image/gif", "GIF", "image/webp", "WebP"];
 
-    internal static ClipboardImageSource? Capture(nint window, uint sequence, bool probeOnly = false)
+    internal static ClipboardImageSource? Capture(nint window, uint sequence, bool probeOnly = false, bool sendMarked = false)
     {
         if (!OpenClipboard(window)) throw new ExternalException();
         try
         {
-            if (sequence != PrivateClipboard.Sequence || IsClipboardFormatAvailable(RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing"))
-                || IsClipboardFormatAvailable(RegisterClipboardFormatW("CanIncludeInClipboardHistory"))
-                || IsClipboardFormatAvailable(RegisterClipboardFormatW("CanUploadToCloudClipboard"))) return null;
+            if (sequence != PrivateClipboard.Sequence || PrivateClipboard.SkipSource(sendMarked)) return null;
             if (IsClipboardFormatAvailable(FileDrop))
             {
                 nint drop = GetClipboardData(FileDrop);
