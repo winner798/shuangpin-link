@@ -348,6 +348,11 @@ fs::path WeaselUserDataPath() {
     replace(handler, 'rime.weasel', 'rime.shuangpin_link', expected=8)
     replace(handler, '"weasel"', '"shuangpin_link"', expected=3)
     replace(handler, 'WeaselDeployerMutex', 'ShuangpinLinkDeployerMutex')
+    shutil.copyfile(native / 'HabitVault.h', handler.parent / 'HabitVault.h')
+    replace(handler, '#include "stdafx.h"', '#include "stdafx.h"\n#include "HabitVault.h"')
+    replace(handler, '  RimeSessionId session_id = (RimeSessionId)rime_api->create_session();',
+            '  RimeSessionId session_id = (RimeSessionId)rime_api->create_session();\n'
+            '  habit_vault::attach(rime_api, session_id, WeaselUserDataPath() / L"link_habits");')
     replace(handler, '  rime_api->initialize(NULL);',
             '  std::error_code directoryError;\n'
             '  std::filesystem::create_directories(WeaselUserDataPath() / L"link_habits", directoryError);\n'

@@ -74,8 +74,7 @@ local function count_choice(key, word)
     end
     local value = table.concat(parts, " ")
     if value ~= rows[key] then
-        db:update(key, value)
-        cache(key, value)
+        if db:update(key, value) then cache(key, value) end
     end
 end
 
@@ -210,24 +209,23 @@ function filter.init(env)
         env.mobile_groups = require("link_mobile_han").groups_for(env.engine.schema)
     end
     env.enabled = env.engine.schema.config:get_bool("translator/enable_user_dict") ~= false
-    if env.enabled then
-        if not db then
-            local storage = LevelDb("link_habits/choices")
-            if storage and storage:open() then db = storage end
-        end
-        users = users + 1
-    end
+    if not db then db = require("link_vault").open(env.engine.context) end
+    users = users + 1
     local ctx = env.engine.context
     env.commit = ctx.commit_notifier:connect(function(context) remember(context, env) end)
     env.option = ctx.option_update_notifier:connect(function(context, name)
-        if name == "link_dismiss_prediction" then
+        if name == "link_unlock" and not db then
+            db = require("link_vault").open(context,os.getenv("SHUANGPIN_HABITS_KEY"))
+        elseif name == "link_dismiss_prediction" then
             if not prediction_menu.dismiss(context) and context.input == "" then reset(env) end
         elseif name == "link_new_editor" or name == "link_private" or name == "incognito_mode" or name == "ascii_mode" then
             reset(env)
         end
     end)
     env.property = ctx.property_update_notifier:connect(function(_, name)
-        if name == "link_break" then reset(env) end
+        if name == "link_vault_key" and not db then
+            db = require("link_vault").open(ctx,ctx:get_property(name))
+        elseif name == "link_break" then reset(env) end
     end)
     env.update = ctx.update_notifier:connect(function(context)
         if not env.pending or context.input ~= "" then return end
@@ -249,12 +247,10 @@ function filter.fini(env)
     env.option:disconnect()
     env.property:disconnect()
     env.update:disconnect()
-    if env.enabled then
-        users = users - 1
-        if users == 0 and db then
-            db:close()
-            db, rows, ring, cursor = nil, {}, {}, 1
-        end
+    users = users - 1
+    if users == 0 and db then
+        db:close()
+        db, rows, ring, cursor = nil, {}, {}, 1
     end
 end
 

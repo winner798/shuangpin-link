@@ -525,6 +525,12 @@ def prepare_android():
                 setRimeOption("ascii_mode", editorMode.select(value))
             }
             "link_private" -> {
+                if (!getRimeOption("link_vault_ready") && !value) {
+                    com.osfans.trime.link.HabitVault.attach(UserDataManager.userDataDir) {
+                        setRimeOption("link_unlock", !getRimeOption("link_unlock"))
+                        getRimeOption("link_vault_ready")
+                    }
+                }
                 deferredNumberAscii = false
                 editorMode.privateField = value
                 setRimeOption(option, value)

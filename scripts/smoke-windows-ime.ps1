@@ -135,6 +135,11 @@ try {
     dotnet $editorAssembly $output $dll 2>&1 |
         Tee-Object -FilePath (Join-Path $output 'editor.txt')
 
+    if (!(Test-Path -LiteralPath (Join-Path $rime 'link_habits/sealed-v1.userdb/CURRENT')) -or
+        (Test-Path -LiteralPath (Join-Path $rime 'link_habits/choices.userdb'))) {
+        throw 'The installed input service did not complete encrypted habit storage initialization.'
+    }
+    Write-Output 'Verified encrypted habit database initialization and legacy cleanup.'
     & (Join-Path $PSScriptRoot 'smoke-windows-ime/image-network.ps1') -Editor $editorAssembly -AppPath $appPath -Isolated
 
     $selected = Get-Content -Raw -LiteralPath (Join-Path $rime 'user.yaml')

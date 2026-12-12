@@ -47,6 +47,13 @@ public class PairedImageSmoke extends Instrumentation {
                     .setBlockModes("GCM").setEncryptionPaddings("NoPadding").setKeySize(256).build());
                 key=gen.generateKey();
             }
+            java.io.File habits = new java.io.File(getTargetContext().getExternalFilesDir(null), "rime/link_habits");
+            if (!new java.io.File(habits, "sealed-v1.userdb/CURRENT").isFile()
+                    || new java.io.File(habits, "choices.userdb").exists()
+                    || !new java.io.File(getTargetContext().getNoBackupFilesDir(), "habits-key.bin").isFile()) {
+                throw new AssertionError("Encrypted habit database initialization failed");
+            }
+            phase("Verified Keystore-wrapped habit key and encrypted database initialization");
             String device = new JSONObject().put("server","https://10.0.2.2:18766").put("token",args.getString("token"))
                 .put("key",args.getString("key")).toString();
             Cipher gcm=Cipher.getInstance("AES/GCM/NoPadding");

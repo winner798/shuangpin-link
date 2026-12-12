@@ -16,6 +16,9 @@ options.add_argument("--data", type=Path, default=Path(".build/windows-data"), h
 options.add_argument("--memory-phase", choices=("train", "reopen"), help=argparse.SUPPRESS)
 options.add_argument("--memory-profile", type=Path, help=argparse.SUPPRESS)
 args = options.parse_args()
+# Synthetic process-only key shared by the two scratch-profile phases.
+if not args.memory_phase:
+    os.environ["SHUANGPIN_HABITS_KEY"] = os.urandom(32).hex()
 dll_path = args.dll.resolve()
 dll_folder = os.add_dll_directory(str(dll_path.parent))
 lib = c.CDLL(str(dll_path))
@@ -49,6 +52,19 @@ class Commit(c.Structure):
 def prepare_profile(user):
     shutil.copytree(args.data, user, dirs_exist_ok=True)
     (user / "link_habits").mkdir(exist_ok=True)
+    if args.memory_phase == "train":
+        script = user / "lua/link_words.lua"
+        seed = """local seeded = false
+function filter.init(env)
+    if not seeded then
+        seeded = true
+        local old = LevelDb("link_habits/choices")
+        assert(old:open())
+        assert(old:update("after/加密迁移样本","迁移联想样本:9"))
+        old:close()
+    end"""
+        script.write_text(script.read_text(encoding="utf-8").replace("function filter.init(env)",seed),
+                          encoding="utf-8")
     # Exercise the same per-schema switch used by both clients' "pause learning" setting.
     if not args.memory_phase:
         (user / "double_pinyin_mspy.custom.yaml").write_text(
@@ -77,6 +93,14 @@ def run_suite(user):
         api("StartMaintenance", I, I)(int(args.memory_phase != "reopen"))
         api("JoinMaintenanceThread", None)()
         session = api("CreateSession", Z)()
+        if args.memory_phase == "reopen":
+            api("SetProperty", None, Z, S, S)(session, b"link_vault_key", os.urandom(32).hex().encode())
+            assert not api("GetOption", I, Z, S)(session, b"link_vault_ready")
+            api("SetOption", None, Z, S, I)(session, b"link_unlock", 1)
+        else:
+            api("SetProperty", None, Z, S, S)(session, b"link_vault_key", os.environ["SHUANGPIN_HABITS_KEY"].encode())
+            api("SetProperty", None, Z, S, S)(session, b"link_vault_key", b"")
+        assert api("GetOption", I, Z, S)(session, b"link_vault_ready"), "Encrypted vault failed to open"
         def menu():
             ctx = Context(c.sizeof(Context)-4)
             assert api("GetContext", I, Z, c.POINTER(Context))(session,c.byref(ctx))
@@ -456,6 +480,13 @@ def run_suite(user):
         assert commit() == "@16 "
         api("DestroySession", I, Z)(session)
         session = api("CreateSession", Z)()
+        if args.memory_phase == "reopen":
+            api("SetProperty", None, Z, S, S)(session, b"link_vault_key", os.urandom(32).hex().encode())
+            assert not api("GetOption", I, Z, S)(session, b"link_vault_ready")
+            api("SetOption", None, Z, S, I)(session, b"link_unlock", 1)
+        else:
+            api("SetProperty", None, Z, S, S)(session, b"link_vault_key", os.environ["SHUANGPIN_HABITS_KEY"].encode())
+            api("SetProperty", None, Z, S, S)(session, b"link_vault_key", b"")
         assert api("SelectSchema", I, Z, S)(session, b"rime_ice")
         option("ascii_mode", False)
         type_code("zzqa")
@@ -481,3 +512,10 @@ if __name__ == "__main__":
             for phase in ("train", "reopen"):
                 subprocess.run([sys.executable, "-X", "utf8", "-B", __file__, *sys.argv[1:],
                                 "--memory-profile", temp, "--memory-phase", phase], check=True)
+                vault = Path(temp) / "link_habits" / "sealed-v1.userdb"
+                files = [f for f in vault.iterdir() if f.is_file()]
+                assert files
+                for file in files:
+                    contents = file.read_bytes()
+                    for marker in ("加密迁移样本", "迁移联想样本", "流光玻璃", "紫瓷圆盘"):
+                        assert marker.encode() not in contents, "Plaintext in sealed vault"
