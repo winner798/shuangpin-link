@@ -184,9 +184,22 @@ def bypass_editor_shortcuts(source):
     replace(tsf / 'WeaselTSF.h', '  UINT_PTR _linkPredictionTimer = 0;', '''  UINT_PTR _linkPredictionTimer = 0;
   bool _linkDismissBeforeTyping = false;
   bool _linkShortcutDown[26]{};
+  bool _linkSystemKey[256]{};
+  static bool _LinkSystemInput();
   void _QueueLinkDismiss();
   bool _PassEditorShortcut(WPARAM key, BOOL* eaten, bool up = false);''')
     replace(events, 'static weasel::KeyEvent prevKeyEvent;', '''bool WeaselTSF::_PassEditorShortcut(WPARAM key, BOOL* eaten, bool up) {
+  // The menu can take focus between X-down and X-up. Do not send either
+  // half of a Windows chord (or the Windows key itself) to the engine.
+  const bool system = key == VK_LWIN || key == VK_RWIN ||
+      (key < 256 && up && _linkSystemKey[key]) || _LinkSystemInput();
+  if (key < 256 && !up) _linkSystemKey[key] = system;
+  if (system) {
+    if (_linkPredictionContext) _QueueLinkDismiss();
+    _fTestKeyDownPending = _fTestKeyUpPending = FALSE;
+    *eaten = FALSE;
+    return true;
+  }
   // A release may arrive after Ctrl is already up. Keep both TSF test
   // and delivery callbacks on the same path until the next key down.
   const bool letter = key >= 'A' && key <= 'Z';
@@ -478,6 +491,52 @@ fs::path WeaselUserDataPath() {
     globals_cpp = tsf / 'Globals.cpp'
     add_passive_predictions(source, native)
     bypass_editor_shortcuts(source)
+    service = tsf / 'WeaselTSF.cpp'
+    replace(service, 'STDAPI WeaselTSF::Deactivate() {', """bool WeaselTSF::_LinkSystemInput() {
+  if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN) |
+       GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000)
+    return true;
+  GUITHREADINFO info{};
+  info.cbSize = sizeof(info);
+  if (!GetGUIThreadInfo(GetCurrentThreadId(), &info)) return false;
+  if (info.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE))
+    return true;
+  HWND focus = info.hwndFocus ? info.hwndFocus : info.hwndActive;
+  if (!focus) return false;
+  wchar_t name[64]{};
+  GetClassNameW(focus, name, ARRAYSIZE(name));
+  return !wcscmp(name, L"Shell_TrayWnd") || !wcscmp(name, L"Shell_SecondaryTrayWnd") ||
+         !wcscmp(name, L"MSTaskListWClass") ||
+         !wcscmp(name, L"#32768");
+}
+
+STDAPI WeaselTSF::Deactivate() {""")
+    # Opt out only on the shell taskbar UI thread. Explorer address bars,
+    # rename fields and search windows on their own threads retain the IME.
+    replace(service, '  _activateFlags = dwFlags;', """  _activateFlags = dwFlags;
+  HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+  if (tray && GetWindowThreadProcessId(tray, nullptr) == GetCurrentThreadId())
+    return S_OK;""")
+    replace(service, 'STDAPI WeaselTSF::Deactivate() {',
+            'STDAPI WeaselTSF::Deactivate() {\n  if (!_pThreadMgr) return S_OK;')
+    # Balance the thread focus subscription. The upstream teardown removed
+    # the thread manager sink twice and kept the focus callback alive.
+    replace(service, '  _UninitCompartment();\n\n  _UninitThreadMgrEventSink();', '  _UninitCompartment();')
+    replace(service, '  m_client.EndSession();', '  _UninitThreadFocusSink();\n  m_client.EndSession();')
+    replace(service, 'void WeaselTSF::_UninitThreadFocusSink() {', """void WeaselTSF::_UninitThreadFocusSink() {
+  if (!_pThreadMgr || _dwThreadFocusSinkCookie == TF_INVALID_COOKIE) return;""")
+    replace(service, '  if (FAILED(pSource->UnadviseSink(_dwThreadFocusSinkCookie)))\n    return;',
+            '  const DWORD cookie = _dwThreadFocusSinkCookie;\n  _dwThreadFocusSinkCookie = TF_INVALID_COOKIE;\n  pSource->UnadviseSink(cookie);')
+    replace(service, '  _EnsureServerConnected();', '  if (!_LinkSystemInput()) _EnsureServerConnected();')
+    replace(service, 'STDMETHODIMP WeaselTSF::OnSetThreadFocus() {',
+            'STDMETHODIMP WeaselTSF::OnSetThreadFocus() {\n  if (!_pThreadMgr || _LinkSystemInput()) return S_OK;')
+    replace(service, 'STDMETHODIMP WeaselTSF::OnKillThreadFocus() {',
+            'STDMETHODIMP WeaselTSF::OnKillThreadFocus() {\n  if (!_pThreadMgr || (!_IsComposing() && !_linkPredictionContext && !_status.composing)) return S_OK;')
+    replace(tsf / 'KeyEventSink.cpp', '  if (fForeground)\n    m_client.FocusIn();', """  if (fForeground && _LinkSystemInput()) return S_OK;
+  if (!fForeground && !_IsComposing() && !_linkPredictionContext && !_status.composing &&
+      (_linkDismissBeforeTyping || _LinkSystemInput())) return S_OK;
+  if (fForeground)
+    m_client.FocusIn();""")
     for old, new in (
         ('c_clsidTextService', '0xa6d4a312, 0x7df3, 0x4bd0, {0x9d, 0x84, 0xbb, 0xd2, 0x5b, 0xc6, 0x0a, 0xa1}'),
         ('c_guidProfile', '0x40cfbb46, 0x1eb1, 0x41f3, {0xa3, 0x36, 0x75, 0xcb, 0x9a, 0x13, 0x7b, 0xd2}'),

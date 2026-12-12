@@ -356,6 +356,55 @@ internal static class Program
             await WaitFor(() => editor.Text == "甲测乙", $"{name}: paste after fast cut failed.");
         }
         editor.Clear();
+        if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+            await AssertSystemMenu(window, editor, keys, name);
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint FindWindow(string className, string? title);
+    [DllImport("user32.dll")]
+    private static extern nint SendMessageTimeout(nint hwnd, uint message, nuint w, nint l,
+        uint flags, uint timeout, out nuint result);
+
+    private static async Task AssertSystemMenu(Form window, RichTextBox editor, string keys, string name)
+    {
+        var tray = FindWindow("Shell_TrayWnd", null);
+        GetWindowThreadProcessId(tray, out uint pid);
+        bool observed = false;
+        foreach (var win in new[] { Keys.LWin, Keys.RWin })
+        {
+            await EnsureFocus(window, editor);
+            if (win == Keys.RWin)
+            {
+                await TypeCode(window, editor, keys);
+                await SendChord(window, editor, Keys.Space);
+                await WaitFor(() => editor.Text == "你好" && CandidateWindowVisible(), "Missing pre-menu prediction.");
+            }
+            var before = editor.Text;
+            var inputs = new[] { KeyInput(win, false, true), KeyInput(Keys.X, false),
+                KeyInput(win == Keys.LWin ? Keys.X : win, true, win == Keys.RWin),
+                KeyInput(win == Keys.LWin ? win : Keys.X, true, win == Keys.LWin) };
+            if (SendInput(4, inputs, Marshal.SizeOf<Input>()) != 4)
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            await Task.Delay(850);
+            observed |= GetForegroundWindow() != window.Handle || FindWindow("#32768", null) != 0;
+            if (CandidateWindowVisible() || editor.Text != before)
+                throw new InvalidOperationException($"{name}: Win+X reached the IME.");
+            var escape = new[] { KeyInput(Keys.Escape, false), KeyInput(Keys.Escape, true) };
+            if (SendInput(2, escape, Marshal.SizeOf<Input>()) != 2)
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            await Task.Delay(450);
+            if (tray != 0)
+            {
+                var current = FindWindow("Shell_TrayWnd", null);
+                GetWindowThreadProcessId(current, out uint currentPid);
+                if (current != tray || currentPid != pid || SendMessageTimeout(tray, 0, 0, 0, 2, 2000, out _) == 0)
+                    throw new InvalidOperationException("Win+X restarted or stalled the taskbar.");
+            }
+            await EnsureFocus(window, editor);
+            editor.Clear();
+        }
+        Console.WriteLine($"{name}: Win+X passed, taskbar present={tray != 0}, menu or focus change={observed}.");
     }
 
     private static async Task SendReturn(Form window, Control editor, bool keypad)
