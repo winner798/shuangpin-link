@@ -40,6 +40,7 @@ internal class LinkImages(
     private val scope: CoroutineScope,
     private val canObserve: () -> Boolean,
     private val safe: () -> Boolean,
+    private val safePaste: () -> Boolean,
 ) {
     private val clipboard = requireNotNull(ime.getSystemService(ClipboardManager::class.java))
     private val state = MutableStateFlow(ImageStatus())
@@ -327,7 +328,7 @@ internal class LinkImages(
         val action = retry
         val image = ready
         when {
-            !safe() || !enabled -> reset()
+            !safePaste() || !enabled -> reset()
             action != null -> action()
             image != null && System.currentTimeMillis() < image.expires -> {
                 val accepts = ime.currentInputEditorInfo?.contentMimeTypes.orEmpty().any { ClipDescription.compareMimeTypes(image.mime, it) }

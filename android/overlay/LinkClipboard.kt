@@ -165,7 +165,8 @@ internal class LinkClipboard(
                 try { runCatching { ClipboardCodec.seal(active.outbound, ClipboardCodec.PEER, id, stamp, bytes) }.getOrNull() }
                 finally { bytes.fill(0) }
             }
-            if (generation != active.localChange || !isAuthorized(active)) return@launch
+            if (generation != active.localChange || !isAuthorized(active) ||
+                stamp <= settings.prefs.getLong("clipboardReceivedAtV2", 0)) return@launch
             active.pending = encrypted
             active.changes.trySend(Unit)
         }
@@ -203,7 +204,6 @@ internal class LinkClipboard(
                 delay(1_000)
                 continue
             }
-            val localChange = active.localChange
             try {
                 val data = active.client.call("GET", "clip?after=$revision&wait=20", responseLimit = RESPONSE_LIMIT, apiVersion = 2)
                 if (data == null) {
@@ -216,9 +216,11 @@ internal class LinkClipboard(
                     continue
                 }
                 if (!canReceive()) continue
-                revision = nextRevision
-                if (localChange != active.localChange || active.pending != null || !isAuthorized(active)) continue
+                if (!isAuthorized(active)) break
+                // A local copy during a long poll may precede the remote reply.
+                // Compare authenticated times and protect the write with the current generation.
                 receivePacket(active, data)
+                revision = nextRevision
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
@@ -244,6 +246,8 @@ internal class LinkClipboard(
         if (text.isEmpty() || !isAuthorized(active) || !ClipboardCodec.isFresh(at) || !images.acceptsText(at)) return
         // Persist the authenticated high-water mark before exposing the data to the OS.
         if (!settings.recordClipboardReceipt(active.pairing.record, at)) return
+        if (generation != active.localChange || !canReceive() || !isAuthorized(active)) return
+        active.pending = null
         images.textReceived(at)
         val clip = ClipData.newPlainText(REMOTE_LABEL, text)
         clip.description.extras = PersistableBundle().apply {

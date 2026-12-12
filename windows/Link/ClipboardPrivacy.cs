@@ -190,7 +190,6 @@ internal sealed partial class LinkWindow
         long after = 0;
         while (!token.IsCancellationRequested)
         {
-            long localChange = localClipboardGeneration;
             try
             {
                 int wait = clipboardPeerReady ? 20 : 0;
@@ -206,8 +205,11 @@ internal sealed partial class LinkWindow
                 if (clip is null) continue;
                 if (clip.Revision <= after) throw new InvalidDataException("中继返回的剪贴板版本无效。");
                 CaptureClipboard();
-                if (clip.Envelope != null && session != null && clip.SentAt > session.AcceptedClipboardTime &&
-                    clip.SentAt > lastLocalClipboardAt && clipboardPending == null && localChange == localClipboardGeneration)
+                // One long poll can span a local copy, an image response and a newer
+                // text message. Compare their times, then guard the write by sequence.
+                if (clip.Envelope != null && session != null &&
+                    clip.SentAt > Math.Max(session.AcceptedClipboardTime, lastLocalClipboardAt) &&
+                    clip.SentAt > lastClipboardSentAt)
                 {
                     try { await ApplyAuthenticatedClipboard(key, clip, PrivateClipboard.Sequence, token); }
                     catch (ExternalException)

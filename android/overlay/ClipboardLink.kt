@@ -63,7 +63,7 @@ internal class ClipboardLink(private val ime: InputMethodService, private val sc
     }
     private val canReceive = { canObserve() && (!inputViewActive || safeFocus()) }
     val history = LinkHistory(ime, settings, scope, canObserve)
-    val images = LinkImages(ime, settings, scope, canObserve, canReceive)
+    val images = LinkImages(ime, settings, scope, canObserve, canReceive, safeFocus)
     private val clipboard = LinkClipboard(ime, settings, scope, history, images, canObserve, safeFocus, canReceive)
     private val screenLock = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
