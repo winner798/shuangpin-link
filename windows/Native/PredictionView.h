@@ -43,6 +43,16 @@ void WeaselTSF::_StartLinkPrediction(TfEditCookie ec) {
     _linkPredictionWindow = editor;
 }
 
+void WeaselTSF::_QueueLinkDismiss() {
+  if (!_linkPredictionContext || _linkDismissBeforeTyping) return;
+  _linkDismissBeforeTyping = true;
+  _status.composing = false;
+  // Let the editor return from WM_CUT before releasing TSF UI objects.
+  if (!_linkPredictionWatcher || !_linkPredictionTimer ||
+      !PostMessageW(_linkPredictionWatcher, WM_APP + 19, 0, 0))
+    _EndLinkPrediction(false);
+}
+
 void WeaselTSF::_EndLinkPrediction(bool notifyEngine) {
   if (!_linkPredictionContext) return;
   if (_linkPredictionWatcher) {
@@ -58,7 +68,7 @@ void WeaselTSF::_EndLinkPrediction(bool notifyEngine) {
   }
   _linkPredictionContext.Release();
   _linkPredictionAnchor.Release();
-  if (notifyEngine) {
+  if (notifyEngine && !_linkDismissBeforeTyping) {
     m_client.ClearComposition(true);
     _status.composing = false;
   }
@@ -80,6 +90,11 @@ void WeaselTSF::_CheckPredictionCaret(ITfContext* context, TfEditCookie ec) {
 
 LRESULT CALLBACK WeaselTSF::_LinkPointerMessage(HWND window, UINT message, WPARAM wParam,
                                                 LPARAM lParam, UINT_PTR, DWORD_PTR owner) {
+  if (message == WM_APP + 19) {
+    com_ptr<WeaselTSF> service(reinterpret_cast<WeaselTSF*>(owner));
+    if (service->_linkDismissBeforeTyping) service->_EndLinkPrediction(false);
+    return 0;
+  }
   if (message == WM_TIMER) {
     com_ptr<WeaselTSF> service(reinterpret_cast<WeaselTSF*>(owner));
     POINT cursor{};
@@ -135,8 +150,10 @@ LRESULT CALLBACK WeaselTSF::_LinkEditorMessage(HWND window, UINT message, WPARAM
 #endif
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_CONTEXTMENU:
     case WM_HSCROLL: case WM_VSCROLL: case WM_KILLFOCUS: case WM_NCDESTROY:
-    case WM_COPY: case WM_CUT: case WM_PASTE: case WM_CLEAR: case WM_UNDO:
       reinterpret_cast<WeaselTSF*>(id)->_EndLinkPrediction(true);
+      break;
+    case WM_COPY: case WM_CUT: case WM_PASTE: case WM_CLEAR: case WM_UNDO:
+      reinterpret_cast<WeaselTSF*>(id)->_QueueLinkDismiss();
       break;
   }
   return DefSubclassProc(window, message, wParam, lParam);

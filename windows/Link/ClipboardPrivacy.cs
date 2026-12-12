@@ -14,7 +14,7 @@ internal sealed partial class LinkWindow
     OutgoingClip? clipboardPending;
     uint lastClipboardSequence;
     uint syncBaseline;
-    bool readingClipboard;
+    bool readingClipboard, captureQueued;
     long lastClipboardSentAt;
     bool clipboardPeerReady;
     bool changingClipboardPair;
@@ -52,7 +52,15 @@ internal sealed partial class LinkWindow
                 RestartClipboard();
             }
         }
-        if (message.Msg == 0x031D) CaptureClipboard();
+        if (message.Msg == 0x031D && !captureQueued && !exiting && !Disposing)
+        {
+            captureQueued = true;
+            BeginInvoke(() =>
+            {
+                captureQueued = false;
+                if (!exiting && !IsDisposed && !Disposing) CaptureClipboard();
+            });
+        }
         base.WndProc(ref message);
     }
 
@@ -124,7 +132,7 @@ internal sealed partial class LinkWindow
         if ((!CanRecordHistory && !send) || !InteractiveDesktop()) return;
         try
         {
-            if (send && session is { ImagesEnabled: true } && ClipboardImages.HasImageFormat() && await CaptureNewImage(sequence)) return;
+            if (send && session is { ImagesEnabled: true } && await Task.Run(ClipboardImages.HasImageFormat) && generation == localClipboardGeneration && await CaptureNewImage(sequence)) return;
             bool marked = send && session is { SendMarked: true, Paused: false };
             (uint Sequence, string? Text) snapshot;
             for (int attempt = 0; ; attempt++)

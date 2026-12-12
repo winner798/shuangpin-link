@@ -183,18 +183,26 @@ def bypass_editor_shortcuts(source):
     events = tsf / 'KeyEventSink.cpp'
     replace(tsf / 'WeaselTSF.h', '  UINT_PTR _linkPredictionTimer = 0;', '''  UINT_PTR _linkPredictionTimer = 0;
   bool _linkDismissBeforeTyping = false;
-  bool _PassEditorShortcut(WPARAM key, BOOL* eaten);''')
-    replace(events, 'static weasel::KeyEvent prevKeyEvent;', '''bool WeaselTSF::_PassEditorShortcut(WPARAM key, BOOL* eaten) {
-  if (_IsComposing()) return false;
+  bool _linkShortcutDown[26]{};
+  void _QueueLinkDismiss();
+  bool _PassEditorShortcut(WPARAM key, BOOL* eaten, bool up = false);''')
+    replace(events, 'static weasel::KeyEvent prevKeyEvent;', '''bool WeaselTSF::_PassEditorShortcut(WPARAM key, BOOL* eaten, bool up) {
+  // A release may arrive after Ctrl is already up. Keep both TSF test
+  // and delivery callbacks on the same path until the next key down.
+  const bool letter = key >= 'A' && key <= 'Z';
+  const bool held = letter && up && _linkShortcutDown[key - 'A'];
+  if (letter && !up) _linkShortcutDown[key - 'A'] = false;
   const bool enter = key == VK_RETURN && !(GetKeyState(VK_CONTROL) & 0x8000) &&
       !(GetKeyState(VK_MENU) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000) &&
       !((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000);
-  if (enter && (_fTestKeyDownPending || _fTestKeyUpPending)) return false;
-  if (!enter && key != VK_CONTROL && key != VK_LCONTROL && key != VK_RCONTROL &&
+  if (enter && (_IsComposing() || _fTestKeyDownPending || _fTestKeyUpPending)) return false;
+  if (!held && !enter && key != VK_CONTROL && key != VK_LCONTROL && key != VK_RCONTROL &&
       (!(GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000) ||
        (key != 'X' && key != 'C' && key != 'V' && key != 'A' && key != 'Z' && key != 'Y')))
     return false;
-  if (enter || (_linkPredictionContext && key != VK_CONTROL && key != VK_LCONTROL && key != VK_RCONTROL)) {
+  if (letter && !up) _linkShortcutDown[key - 'A'] = true;
+  if (letter && _linkPredictionContext) _QueueLinkDismiss();
+  if (enter) {
     _EndLinkPrediction(false);
     _status.composing = false;
     _linkDismissBeforeTyping = true;
@@ -207,8 +215,9 @@ def bypass_editor_shortcuts(source):
 static weasel::KeyEvent prevKeyEvent;''')
     for name in ('OnTestKeyDown', 'OnKeyDown', 'OnTestKeyUp', 'OnKeyUp'):
         replace_pattern(events, rf'(?s)(STDAPI WeaselTSF::{name}\(ITfContext\* pContext,.*?BOOL\* pfEaten\) \{{)',
-                        lambda match: match[0] + '\n  if (_PassEditorShortcut(wParam, pfEaten)) return S_OK;')
+                        lambda match: match[0] + '\n  if (_PassEditorShortcut(wParam, pfEaten, ' + ('true' if name.endswith('Up') else 'false') + ')) return S_OK;')
     replace(events, '  const HWND focus = GetFocus();', '''  if (_linkDismissBeforeTyping) {
+    _EndLinkPrediction(false);
     _linkDismissBeforeTyping = false;
     m_client.ClearComposition(true);
   }

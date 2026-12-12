@@ -117,7 +117,11 @@ public class HistorySmoke extends Instrumentation {
             tap(awaitText("清空"));
             tap(awaitText("确认清空"));
             awaitText("暂无剪贴板历史");
-            result.putString("status", "Clipboard preview, paste, deletion and marked clip inclusion verified");
+            runOnMainSync(() -> editor.setSelection(editor.length() - 1));
+            copy("验证码 482916，请访问 https://example.org/path", false);
+            tap(awaitText("482916"));
+            waitForEditor("左Second ordinary test clip482916右");
+            result.putString("status", "Clipboard preview, paste, deletion, marked clip and OTP insertion verified");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable failure) {
             result.putString("error", failure.toString());

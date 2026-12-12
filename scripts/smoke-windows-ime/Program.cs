@@ -342,6 +342,19 @@ internal static class Program
         editor.Select(0, editor.TextLength);
         await SendChord(window, editor, Keys.ControlKey, Keys.X);
         await WaitFor(() => editor.TextLength == 0, $"{name}: Ctrl+X failed after dismissing predictions.");
+        for (int i = 0; i < 5; i++)
+        {
+            editor.Text = "甲测乙";
+            editor.Select(1, 1);
+            await EnsureFocus(window, editor);
+            Input[] cut = { KeyInput(Keys.ControlKey, false), KeyInput(Keys.X, false),
+                            KeyInput(Keys.ControlKey, true), KeyInput(Keys.X, true) };
+            if (SendInput((uint)cut.Length, cut, Marshal.SizeOf<Input>()) != cut.Length)
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            await WaitFor(() => editor.Text == "甲乙", $"{name}: Ctrl-first release cut failed.");
+            await SendChord(window, editor, Keys.ControlKey, Keys.V);
+            await WaitFor(() => editor.Text == "甲测乙", $"{name}: paste after fast cut failed.");
+        }
         editor.Clear();
     }
 
