@@ -228,7 +228,8 @@ internal class LinkImages(
                 require(next > revision)
                 revision = next
                 val event = ImageEvent(metadata.getString("id"), metadata.getLong("sentAt"), metadata.getInt("size"), metadata.getString("sender"))
-                if (event.sender != ClipboardCodec.OWNER || !canReceive(p, event)) continue
+                if (event.sender != ClipboardCodec.OWNER || !allowed(p) || !ClipboardCodec.isFresh(event.at) ||
+                    event.at <= maxOf(lastLocal, settings.prefs.getLong("clipboardReceivedAtV2", 0))) continue
                 reset()
                 download(p, event)
             } catch (c: CancellationException) { throw c }
@@ -246,6 +247,19 @@ internal class LinkImages(
         return settings.isClipboardReceipt(description) || description.timestamp < e.at
     }
 
+    // The InputConnection and visible IME insets settle on different frames.
+    // Keep this authenticated transfer while focus settles. A new copy, session
+    // change, lock or expiry still wins, including after the replay barrier.
+    private suspend fun awaitReady(p: ClipboardPairing, event: ImageEvent, current: Long): Boolean {
+        var wait = 32L
+        while (current == generation && allowed(p) && ClipboardCodec.isFresh(event.at)) {
+            if (safe()) return true
+            delay(wait)
+            wait = minOf(1000L, wait * 2)
+        }
+        return false
+    }
+
     private fun download(p: ClipboardPairing, event: ImageEvent) {
         val current = generation
         val client = LinkHttp(p.device.server, p.device.token)
@@ -256,7 +270,10 @@ internal class LinkImages(
                 val bytes = ByteArray(event.size)
                 val key = ImageWire.key(p.device.key, event.sender)
                 for (first in 0 until event.count step 2) {
-                    if (current != generation || !canReceive(p, event)) { reset(); return@launch }
+                    if (!awaitReady(p, event, current) || !canReceive(p, event)) {
+                        if (current == generation) reset()
+                        return@launch
+                    }
                     state.value = ImageStatus("接收图片 ${first * 100 / event.count}% · 点此取消")
                     transferPair(first, event.count) { i ->
                         val body = requireNotNull(client.call("GET", "image/${event.id}/$i", responseLimit = (IMAGE_CHUNK + 30) * 4 / 3 + 96, apiVersion = 3))
@@ -269,8 +286,14 @@ internal class LinkImages(
                     ReadyImage(uri, info.mime, minOf(System.currentTimeMillis(), event.at) + ClipboardCodec.MAX_AGE_MS,
                         thumbnail(bytes))
                 }
-                if (current != generation || !canReceive(p, event)) { reset(); return@launch }
-                if (!settings.recordClipboardReceipt(p.record, event.at)) { reset(); return@launch }
+                if (!awaitReady(p, event, current) || !canReceive(p, event)) {
+                    if (current == generation) reset()
+                    return@launch
+                }
+                if (!settings.recordClipboardReceipt(p.record, event.at) || !awaitReady(p, event, current)) {
+                    if (current == generation) reset()
+                    return@launch
+                }
                 val clip = ClipData(REMOTE_LABEL, arrayOf(image.mime), ClipData.Item(image.uri))
                 clip.description.extras = PersistableBundle().apply {
                     putString(CLIPBOARD_RECEIPT, event.id)

@@ -349,6 +349,16 @@ internal class LinkClipboard(
         if (session === active) stopSession()
     }
 
+    private suspend fun awaitReceiver(active: Session, generation: Long, at: Long): Boolean {
+        var wait = 32L
+        while (generation == active.localChange && isAuthorized(active) && ClipboardCodec.isFresh(at)) {
+            if (canReceive()) return true
+            withTimeoutOrNull(wait) { active.wake.receiveCatching() }
+            wait = minOf(1000L, wait * 2)
+        }
+        return false
+    }
+
     private suspend fun receivePacket(active: Session, data: JSONObject) {
         if (data.opt("sender") != ClipboardCodec.OWNER) return
         val at = data.integer("sentAt") ?: return
@@ -360,11 +370,11 @@ internal class LinkClipboard(
         val text = withContext(Dispatchers.Default) {
             runCatching { ClipboardCodec.open(active.inbound, ClipboardCodec.OWNER, packet) }.getOrNull()
         } ?: return
-        if (!canReceive() || generation != active.localChange || at <= sentAt) return
+        if (at <= sentAt || !awaitReceiver(active, generation, at)) return
         if (text.isEmpty() || !isAuthorized(active) || !ClipboardCodec.isFresh(at) || !images.acceptsText(at)) return
         // Persist the authenticated high-water mark before exposing the data to the OS.
         if (!settings.recordClipboardReceipt(active.pairing.record, at)) return
-        if (generation != active.localChange || !canReceive() || !isAuthorized(active)) return
+        if (!awaitReceiver(active, generation, at)) return
         active.pending = null
         images.textReceived(at)
         val clip = ClipData.newPlainText(REMOTE_LABEL, text)
