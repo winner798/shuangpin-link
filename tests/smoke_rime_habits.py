@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 options = argparse.ArgumentParser(description=__doc__)
+options.add_argument("--stress", action="store_true", help="Run 100,000 key and menu queries in a scratch profile")
 options.add_argument("--dll", type=Path, default=Path(".build/weasel-test-native/rime.dll"))
 options.add_argument("--shared", type=Path, default=Path(".build/weasel-bin/data"))
 options.add_argument("--data", type=Path, default=Path(".build/windows-data"), help="Prepared product schemas and dictionaries")
@@ -113,6 +114,28 @@ def run_suite(user):
             api("SetOption", None, Z, S, I)(session, name.encode(), enabled)
         def reset():
             api("ClearComposition", None, Z)(session)
+        if args.stress:
+            import time
+            try:
+                for schema, code, repetitions in [(b"rime_ice", "nihao ", 8500), (b"double_pinyin_mspy", "nihk ", 9800)]:
+                    assert api("SelectSchema", I, Z, S)(session, schema)
+                    option("ascii_mode", False)
+                    option("prediction", True)
+                    timings = []
+                    for _ in range(repetitions):
+                        reset()
+                        for letter in code:
+                            start = time.perf_counter_ns()
+                            assert key(ord(letter))
+                            menu()
+                            timings.append((time.perf_counter_ns() - start) / 1e6)
+                        assert commit()
+                    timings.sort()
+                    print(schema, len(timings), "ms p50/p95/p99/max",
+                          *[round(timings[int(q * (len(timings) - 1))], 3) for q in (.5, .95, .99, 1)], flush=True)
+            finally:
+                api("DestroySession", I, Z)(session)
+            return
         def compare_with_idle(spelling, code, modifiers=0):
             outcomes = []
             for predict in (False, True):
@@ -451,6 +474,8 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory(prefix="ime-habits-", dir=".build") as temp:
             run_suite(Path(temp).resolve())
+        if args.stress:
+            raise SystemExit(0)
         # A new native process must reopen the same persisted user database.
         with tempfile.TemporaryDirectory(prefix="ime-memory-", dir=".build") as temp:
             for phase in ("train", "reopen"):

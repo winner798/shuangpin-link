@@ -238,6 +238,22 @@ def bound_pipe_io(source, native):
     for dest, size in [('msg', 'rec_len'), ('buffer.get()', 'buff_size')]:
         replace(cpp, f'::ReadFile(pipe, {dest}, {size}, &lread, NULL)',
                 f'LinkTransfer(pipe, false, {dest}, static_cast<DWORD>({size}), &lread, deadline_)')
+    replace(header, 'Transact(Msg& msg)', 'Transact(Msg& msg, DWORD timeoutMs)')
+    replace(source / 'WeaselIPC/WeaselClientImpl.h', '  UINT session_id;',
+            '  bool firstKey_ = true;\n  UINT session_id;')
+    replace(source / 'WeaselIPC/WeaselClientImpl.cpp', '    return channel.Transact(req);', '''    // Session initialization and lazy dictionary loading can take much
+    // longer than steady-state keystrokes, particularly after installation.
+    DWORD budget = 250;
+    if (Msg == WEASEL_IPC_START_SESSION) {
+      firstKey_ = true;
+      budget = 1800;
+    } else if (Msg == WEASEL_IPC_PROCESS_KEY_EVENT && firstKey_) {
+      firstKey_ = false;
+      budget = 1000;
+    } else if (Msg == WEASEL_IPC_END_MAINTENANCE || Msg == WEASEL_IPC_START_MAINTENANCE) {
+      budget = 3000;
+    }
+    return channel.Transact(req, budget);''')
     replace(header, '  HANDLE hpipe;', '  HANDLE hpipe;\n  ULONGLONG deadline_ = 0, retryAfter_ = 0;')
     replace(cpp, 'bool PipeChannelBase::_Ensure() {', '''bool PipeChannelBase::_Ensure() {
   if (GetTickCount64() < retryAfter_) return false;''')
@@ -247,7 +263,7 @@ def bound_pipe_io(source, native):
       ClearBufferStream();
       return {};
     }
-    deadline_ = GetTickCount64() + 250;
+    deadline_ = GetTickCount64() + timeoutMs;
     try {
       _Send(hpipe, msg);
       return _ReceiveResponse();
