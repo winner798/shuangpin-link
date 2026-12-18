@@ -75,7 +75,8 @@ function filter.init(env)
         "晚些\tzzqi\t99999\n安排\tzzqj\t99999\n晚些安排\tzzqk\t99999\n"
         "春汛\tzzql\t99999\n春讯\tzzql\t99998\n"
         "山麓观测小组今天下午汇报栖息地夜间监测结果\tzzqm\t99999\n"
-        "山麓观测小组今天下午\tzzqn\t99999\n")
+        "山麓观测小组今天下午\tzzqn\t99999\n"
+        "棠\tzzqo\t99999\n丽\tzzqp\t99999\n")
     (user / "custom_phrase.txt").write_text(phrases, encoding="utf-8")
     if args.memory_phase:
         (user / "custom_phrase_double.txt").write_text(phrases, encoding="utf-8")
@@ -190,6 +191,18 @@ def run_suite(user):
             option("link_new_editor", True)
             option("link_new_editor", False)
             reset()
+        def change_prediction(action, index):
+            name = f"link_predict_{action}_{index}"
+            option(name, not api("GetOption", I, Z, S)(session, name.encode()))
+            assert not commit(), "An edit must never commit the target"
+            return menu()
+        def find_later(word):
+            for _ in range(12):
+                if word in menu():
+                    return
+                if not key(0xff56):  # PageDown
+                    break
+            raise AssertionError((word, menu()))
         def verify_identifiers(schema):
             for events, expected in (
                 ([(ord("V"), 1), (ord("2"), 0)], "V2"),
@@ -258,8 +271,28 @@ def run_suite(user):
                     option("link_private", False)
             new_editor()
             enter("tianqi", "天气")
-            print(args.memory_phase, "four personal weather suggestions", menu(), flush=True)
-            assert set(menu()[:4]) == {word for _, word in favorites}, menu()
+            print(args.memory_phase, "personal weather suggestions", menu(), flush=True)
+            # Edits override source weights, survive a fresh process and span both schemas.
+            if args.memory_phase == "train":
+                assert set(menu()[:4]) == {word for _, word in favorites}, menu()
+                before = menu()
+                assert change_prediction("down", 0)[:2] == [before[1], before[0]]
+                assert change_prediction("up", 1) == before
+                assert change_prediction("pin", 3)[0] == before[3]
+                assert change_prediction("delete", 1)[:3] == [before[3], before[1], before[2]]
+                # Delete a public word too, even if the native predictor duplicates it.
+                assert "预报" in menu()
+                assert "预报" not in change_prediction("delete", menu().index("预报"))
+                new_editor()
+                enter("tianqi", "天气")
+            assert menu()[0] == "纸鹤锚点" and set(menu()[1:3]) == {"新式陶灯", "紫瓷圆盘"}, menu()
+            assert "流光玻璃" not in menu() and "预报" not in menu(), menu()
+            choose_prediction(ord("2"), 1)
+            new_editor()
+            assert api("SelectSchema", I, Z, S)(session, b"double_pinyin_mspy")
+            enter("tmqi", "天气")
+            assert menu()[0] == "纸鹤锚点" and "流光玻璃" not in menu(), menu()
+            assert api("SelectSchema", I, Z, S)(session, b"rime_ice")
             new_editor()
             enter("zzqn", "山麓观测小组今天下午")
             assert menu()[0] == "汇报栖息地夜间监测结果", menu()
@@ -339,8 +372,17 @@ def run_suite(user):
                 enter("m;tm", "明天")
                 assert "拟好" not in menu(), menu()
                 new_editor()
+            for code in (("ni", "vi") if schema == b"double_pinyin_mspy" else ("ni", "shi")):
+                new_editor()
+                head = type_code(code)
+                assert len(head) == 7 and all(len(s) == 1 for s in head), (schema, code, head)
+                assert change_prediction("delete", 0) == head  # Never delete a typed spelling.
+            new_editor()
             print(schema, "initials", type_code("zg"))
-            assert "中国" in menu()
+            # In MSPY "zg" is also a full spelling of 增. Its initialisms follow the characters.
+            find_later("中国")
+            click_candidate("中国")
+            new_editor()
             for spelling, word in (("hylj", "会议链接"), ("jtbls", "剪贴板历史")):
                 reset()
                 assert word in type_code(spelling), (schema, spelling, menu())
@@ -399,8 +441,9 @@ def run_suite(user):
         type_code("nihao")
         choose("你好")
         type_code("qie")
-        print("qie",menu())
-        choose("企鹅")
+        assert all(len(s) == 1 for s in menu()), menu()
+        find_later("企鹅")
+        click_candidate("企鹅")
         reset()
         type_code("nihao")
         choose("你好")
@@ -409,7 +452,11 @@ def run_suite(user):
         dismiss_prediction(0xff51, 1)  # Shift+Left extends the editor's selection.
         type_code("zzqa")
         choose("青柚竹筏")
-        type_code("qie")
+        assert all(len(s) == 1 for s in type_code("qie")), menu()
+        assert "企鹅" not in menu()
+        new_editor()
+        enter("zzqa", "青柚竹筏")
+        type_code("qi'e")
         choose("企鹅")
         reset()
         type_code("zzqa")
@@ -461,6 +508,50 @@ def run_suite(user):
             choose("拟好")
         assert type_code("nihao")[0] == "拟好"
         reset()
+        # After a single character, a likely single-character continuation precedes
+        # even a more frequent phrase. Manual promotion remains authoritative.
+        for code, word in (("zzqp", "丽"), ("zzqg", "新式陶灯"), ("zzqg", "新式陶灯")):
+            new_editor()
+            enter("zzqo", "棠")
+            enter(code, word)
+        new_editor()
+        enter("zzqo", "棠")
+        assert menu()[0] == "丽", menu()
+        def absolute_slot(word):
+            # Expanded Android lists provide absolute indices even beyond the first page.
+            class Iterator(c.Structure):
+                _fields_ = [("ptr", P), ("index", I), ("candidate", Candidate)]
+            it = Iterator()
+            assert api("CandidateListBegin", I, Z, c.POINTER(Iterator))(session, c.byref(it))
+            try:
+                while api("CandidateListNext", I, c.POINTER(Iterator))(c.byref(it)):
+                    if it.candidate.text.decode() == word:
+                        return it.index
+            finally:
+                api("CandidateListEnd", None, c.POINTER(Iterator))(c.byref(it))
+            raise AssertionError(word)
+        assert change_prediction("pin", absolute_slot("新式陶灯"))[0] == "新式陶灯", menu()
+        new_editor()
+        enter("zzqo", "棠")
+        assert menu()[0] == "新式陶灯"
+        new_editor()
+        enter("zzqb", "青柚")
+        assert menu() == ["竹筏"]
+        assert not change_prediction("delete", 0)
+        new_editor()
+        enter("zzqb", "青柚")
+        assert not menu() and not key(ord("1")) and not commit()
+        # The same continuation remains usable for a different preceding word.
+        new_editor()
+        enter("zzqe", "明天")
+        assert "见" in menu()
+        change_prediction("delete", menu().index("见"))
+        new_editor()
+        enter("zzqe", "明天")
+        assert "见" not in menu()
+        enter("zzqf", "下午")
+        assert "见" in menu()
+        new_editor()
         for ascii_mode in (False, True):
             option("ascii_mode", ascii_mode)
             print("email choices", type_code("@"))
@@ -517,5 +608,5 @@ if __name__ == "__main__":
                 assert files
                 for file in files:
                     contents = file.read_bytes()
-                    for marker in ("加密迁移样本", "迁移联想样本", "流光玻璃", "紫瓷圆盘"):
+                    for marker in ("加密迁移样本", "迁移联想样本", "流光玻璃", "紫瓷圆盘", "priority/天气", "预报:0"):
                         assert marker.encode() not in contents, "Plaintext in sealed vault"

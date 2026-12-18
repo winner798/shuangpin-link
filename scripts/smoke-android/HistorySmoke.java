@@ -74,6 +74,7 @@ public class HistorySmoke extends Instrumentation {
                 verifyBundledWords();
                 verifyLearnedContinuation();
                 verifyUppercaseCode();
+                verifyPredictionActions();
                 result.putString("status", "Passive predictions yielded to editor actions and explicit selection worked");
                 finish(Activity.RESULT_OK, result);
                 return;
@@ -255,6 +256,83 @@ public class HistorySmoke extends Instrumentation {
             }
             waitForEditor("明天下午开会");
         }
+    }
+
+    private void openThanksPredictions() {
+        runOnMainSync(() -> {
+            editor.setText("");
+            activity.getSystemService(InputMethodManager.class).restartInput(editor);
+        });
+        keyboard(true);
+        selectWord("xiexie", "谢谢");
+        waitForEditor("谢谢");
+    }
+
+    private void verifyPredictionActions() {
+        // A separate context keeps the deletion isolated from the earlier navigation tests.
+        openThanksPredictions();
+        awaitPredictionOrder("你", "大家", "提醒");
+        changePrediction("提醒", "上移一位");
+        awaitPredictionOrder("你", "提醒", "大家");
+        changePrediction("提醒", "下移一位");
+        awaitPredictionOrder("你", "大家", "提醒");
+        changePrediction("提醒", "置顶");
+        awaitPredictionOrder("提醒", "你", "大家");
+        changePrediction("大家", "删除此联想");
+        awaitPredictionOrder("提醒", "你");
+        openThanksPredictions();
+        awaitPredictionOrder("提醒", "你");
+        tap(awaitText("提醒"));
+        waitForEditor("谢谢提醒");
+    }
+
+    private void awaitPredictionOrder(String... words) {
+        long end = SystemClock.uptimeMillis() + 5000;
+        retry: do {
+            SystemClock.sleep(100);
+            if (findMenuItem("删除此联想") != null || (words.length == 2 && find("大家") != null)) continue;
+            int last = -1;
+            for (String word : words) {
+                AccessibilityNodeInfo item = find(word);
+                if (item == null || !word.contentEquals(item.getText())) continue retry;
+                Rect rect = new Rect();
+                item.getBoundsInScreen(rect);
+                if (rect.centerX() <= last) continue retry;
+                last = rect.centerX();
+            }
+            waitForEditor("谢谢");
+            return;
+        } while (SystemClock.uptimeMillis() < end);
+        throw new AssertionError("Incorrect prediction order: " + java.util.Arrays.toString(words));
+    }
+
+    private void changePrediction(String word, String action) {
+        Rect bounds = new Rect();
+        awaitText(word).getBoundsInScreen(bounds);
+        touch(bounds.centerX(), bounds.centerY(), 750);
+        long end = SystemClock.uptimeMillis() + 5000;
+        do {
+            AccessibilityNodeInfo item = findMenuItem(action);
+            if (item != null && item.isEnabled()) {
+                waitForEditor("谢谢");
+                tap(item);
+                return;
+            }
+            SystemClock.sleep(100);
+        } while (SystemClock.uptimeMillis() < end);
+        throw new AssertionError("Missing prediction action: " + action);
+    }
+
+    private AccessibilityNodeInfo findMenuItem(String action) {
+        // Android can report the PopupMenu as a separate application sub-window.
+        for (AccessibilityWindowInfo win : ui.getWindows()) {
+            AccessibilityNodeInfo root = win.getRoot();
+            if (root == null) continue;
+            for (AccessibilityNodeInfo node : root.findAccessibilityNodeInfosByText(action)) {
+                if (node.isVisibleToUser() && node.getText() != null && action.contentEquals(node.getText())) return node;
+            }
+        }
+        return null;
     }
 
     private void verifyUppercaseCode() {

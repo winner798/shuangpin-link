@@ -6,7 +6,7 @@ using System.Text;
 using Microsoft.Win32;
 using ShuangpinLink;
 
-internal static class Program
+internal static partial class Program
 {
     private static readonly Guid ProductClass = new("a6d4a312-7df3-4bd0-9d84-bbd25bc60aa1");
     private static readonly Guid ProductProfile = new("40cfbb46-1eb1-41f3-a336-75cb9a137bd2");
@@ -468,14 +468,8 @@ internal static class Program
         editor.Select(1, 0);
         await TypeCode(window, editor, "nihao");
         await WaitFor(CandidateWindowVisible, "No active spelling candidates for a mouse pick.");
-        void ClickFirstCandidate()
-        {
-            var popup = CandidateWindow();
-            if (!GetWindowRect(popup, out var bounds)) throw new Win32Exception(Marshal.GetLastPInvokeError());
-            // The first horizontal candidate is just inside the left padding, beside its selection label.
-            ClickAt(new Point(bounds.Left + 30 * editor.DeviceDpi / 96, (bounds.Top + bounds.Bottom) / 2), popup);
-        }
-        ClickFirstCandidate();
+        await PredictionMenu(editor, null);
+        ClickAt(FirstCandidate(editor), CandidateWindow());
         await WaitFor(() => editor.Text == committed && CandidateWindowVisible(),
             "Picking 你好 by mouse did not commit it and offer continuations.");
         await SendChord(window, editor, Keys.Escape);
@@ -515,18 +509,32 @@ internal static class Program
         await OpenWeather();
         await SendChord(window, editor, Keys.ControlKey, Keys.D2);
         await WaitFor(() => editor.Text == "天气" && !CandidateWindowVisible(), "Ctrl+2 selected a prediction.");
+        await OpenWeather();
+        var original = await PredictionMenu(editor, "下移一位");
+        var promoted = await PredictionMenu(editor, "删除此联想");
+        if (original == promoted) throw new InvalidOperationException("Moving a suggestion did not update the popup.");
+        await SendChord(window, editor, Keys.D1);
+        await WaitFor(() => editor.Text == "天气" + original, "Deleting a suggestion did not restore the previous first item.");
+        await SendChord(window, editor, Keys.Escape);
+        await OpenWeather();
+        await SendChord(window, editor, Keys.D2);
+        await WaitFor(() => editor.Text.StartsWith("天气") && editor.Text.Length > 2 &&
+            editor.Text != "天气2" && editor.Text != "天气" + promoted,
+            "The deleted weather suggestion returned on reopening the menu.");
+        await SendChord(window, editor, Keys.Escape);
         editor.Clear();
+        Console.WriteLine("Verified the passive-only right-click menu, demotion, deletion and unchanged editor focus.");
         Console.WriteLine("Verified numbered prediction picks from both digit rows, unmatched and ordinary digits, and Ctrl+2.");
         Console.WriteLine("Verified that passive suggestions yield to mouse movement, Space, editor clicks and selection changes.");
     }
 
-    private static void ClickAt(Point point, nint expectedWindow)
+    private static void ClickAt(Point point, nint expectedWindow, bool right = false)
     {
         Cursor.Position = point;
         if (WindowFromPoint(point) != expectedWindow) throw new InvalidOperationException("The target of the isolated test click changed.");
         var click = new Input[2];
-        click[0].Data.Mouse.Flags = 2;
-        click[1].Data.Mouse.Flags = 4;
+        click[0].Data.Mouse.Flags = right ? 8u : 2u;
+        click[1].Data.Mouse.Flags = right ? 16u : 4u;
         if (SendInput(2, click, Marshal.SizeOf<Input>()) != 2) throw new Win32Exception(Marshal.GetLastPInvokeError());
     }
 

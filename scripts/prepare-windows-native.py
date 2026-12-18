@@ -57,22 +57,32 @@ def add_passive_predictions(source, native):
     rime_api->set_option(session, "link_dismiss_prediction", !rime_api->get_option(session, "link_dismiss_prediction"));
   else
     rime_api->clear_composition(session);''')
-    replace(handler, '    if (ctx.menu.num_candidates) {\n      CandidateInfo cinfo;', '''    if (is_composing && ctx.menu.num_candidates && ctx.composition.length == 0)
+    replace(handler, '    if (ctx.menu.num_candidates) {\n      CandidateInfo cinfo;', '''    if (is_composing && ctx.menu.num_candidates && ctx.composition.length == 0) {
       messages.push_back("config.post_commit_prediction=1\\n");
+      if (LinkCanEditPredictions(session_id)) {
+        auto& revision = session_status.predictionRevision;
+        if (++revision == 0) ++revision;
+        messages.push_back("config.prediction_revision=" + std::to_string(revision) + "\\n");
+      }
+    }
     if (ctx.menu.num_candidates) {
       CandidateInfo cinfo;''')
     replace(source / 'include/WeaselIPCData.h', 'Config() : inline_preedit(false) {}',
-            'bool post_commit_prediction = false;\n  Config() : inline_preedit(false) {}')
+            'bool post_commit_prediction = false;\n  unsigned short prediction_revision = 0;\n  Config() : inline_preedit(false) {}')
     replace(source / 'include/WeaselIPCData.h', 'void reset() { inline_preedit = false; }',
-            'void reset() { inline_preedit = false; post_commit_prediction = false; }')
+            'void reset() { inline_preedit = false; post_commit_prediction = false; prediction_revision = 0; }')
     replace(source / 'WeaselIPC/Configurator.cpp', '  if (key[1] == L"inline_preedit") {',
             '  if (!m_pTarget->p_config) return;\n  if (key[1] == L"post_commit_prediction")\n'
-            '    m_pTarget->p_config->post_commit_prediction = bool_value;\n  if (key[1] == L"inline_preedit") {')
+            '    m_pTarget->p_config->post_commit_prediction = bool_value;\n'
+            '  if (key[1] == L"prediction_revision")\n'
+            '    m_pTarget->p_config->prediction_revision = static_cast<unsigned short>(_wtoi(value.c_str()));\n'
+            '  if (key[1] == L"inline_preedit") {')
     # Append commands so a DLL already loaded in another app keeps its original wire protocol.
     server_impl = source / 'WeaselIPCServer/WeaselServerImpl.cpp'
-    replace(ipc, '  WEASEL_IPC_LAST_COMMAND', '  LINK_IPC_QUERY_PICK_API,\n  LINK_IPC_PICK_AND_RESPOND,\n  WEASEL_IPC_LAST_COMMAND')
+    replace(ipc, '  WEASEL_IPC_LAST_COMMAND', '  LINK_IPC_QUERY_PICK_API,\n  LINK_IPC_PICK_AND_RESPOND,\n  LINK_IPC_EDIT_PREDICTION,\n  WEASEL_IPC_LAST_COMMAND')
     replace(server_impl, '  PIPE_MSG_HANDLE(WEASEL_IPC_ECHO, OnEcho)', '''  case LINK_IPC_QUERY_PICK_API: _result = 1; break;
   PIPE_MSG_HANDLE(LINK_IPC_PICK_AND_RESPOND, OnSelectCandidateOnCurrentPage);
+  PIPE_MSG_HANDLE(LINK_IPC_EDIT_PREDICTION, OnSelectCandidateOnCurrentPage);
   PIPE_MSG_HANDLE(WEASEL_IPC_ECHO, OnEcho)''')
     replace(source / 'WeaselIPC/WeaselClientImpl.h', '  UINT session_id;',
             '  bool directPickSupported = false;\n  UINT session_id;')
@@ -114,8 +124,12 @@ def add_passive_predictions(source, native):
     return 0;
   }
   auto eat = [this](std::wstring& msg) { *channel << msg; return true; };
+  if (uMsg == LINK_IPC_EDIT_PREDICTION)
+    return m_pRequestHandler->EditPrediction(wParam, lParam, eat);
   return m_pRequestHandler->SelectCandidateOnCurrentPage(wParam, lParam, eat);''')
-    replace(source / 'include/RimeWithWeasel.h', '  bool __synced;', '  bool pendingLegacyPick = false;\n  bool __synced;')
+    replace(source / 'include/RimeWithWeasel.h', '  bool __synced;',
+            '  bool pendingLegacyPick = false;\n  WORD predictionRevision = 0;\n  bool __synced;')
+    add_prediction_menu(source, native)
     replace(handler, '  Bool handled = rime_api->process_key(session_id, keyEvent.keycode,',
             '''  auto& state = get_session_status(ipc_id);
   const bool refresh = state.pendingLegacyPick && keyEvent.keycode == ibus::Select && keyEvent.mask == 0;
@@ -139,6 +153,14 @@ def add_passive_predictions(source, native):
   com_ptr<ITfRange> _linkPredictionAnchor;
   HWND _linkPredictionWindow = nullptr;
   HWND _linkPredictionWatcher = nullptr;
+  HWND _linkPredictionPanel = nullptr;
+  WORD _linkPredictionRevision = 0;
+  int _linkRightPressed = -1;
+  bool _linkMenuOpen = false;
+  ULONGLONG _linkPointerDeadline = 0;
+  bool _CanEditPrediction(WORD revision);
+  void _OpenPredictionMenu(size_t index, POINT position);
+  static LRESULT CALLBACK _LinkPanelMessage(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
   POINT _linkPredictionCursor{};
   UINT_PTR _linkPredictionTimer = 0;
   static LRESULT CALLBACK _LinkPointerMessage(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
@@ -163,6 +185,7 @@ def add_passive_predictions(source, native):
             '    if (config.post_commit_prediction) {\n'
             '      if (_linkDismissBeforeTyping) {\n'
             '        _status.composing = false;\n        _HideUI();\n        return TRUE;\n      }\n'
+            '      _linkRightPressed = -1;\n      _linkPredictionRevision = config.prediction_revision;\n'
             '      _StartLinkPrediction(ec);\n'
             '    } else if (_status.composing && !_IsComposing()) {')
     replace(edit, '    if (_IsComposing() && config.inline_preedit)', '    if (!config.post_commit_prediction && _IsComposing() && config.inline_preedit)')
@@ -176,6 +199,64 @@ def add_passive_predictions(source, native):
             'STDAPI WeaselTSF::Deactivate() {\n  _EndLinkPrediction(true);')
     replace(tsf / 'WeaselTSF.cpp', '    _DeleteCandidateList();',
             '    _EndLinkPrediction(true);\n    _DeleteCandidateList();')
+
+
+def add_prediction_menu(source, native):
+    # The only clients that receive a nonzero menu revision are TSFs displaying
+    # a passive prediction from a server with the encrypted local store unlocked.
+    ipc = source / 'include/WeaselIPC.h'
+    replace(ipc, 'struct PipeMessage {', '''enum LinkPredictionAction {
+  LinkPinPrediction = 1, LinkPromotePrediction, LinkDemotePrediction, LinkDeletePrediction
+};
+
+struct PipeMessage {''')
+    replace(ipc, '  virtual bool ChangePage(', '''  virtual bool EditPrediction(DWORD request, DWORD session_id, EatLine eat) { return false; }
+  virtual bool ChangePage(''')
+    replace(source / 'include/RimeWithWeasel.h', '  virtual bool ChangePage(',
+            '  bool EditPrediction(DWORD request, WeaselSessionId ipc_id, EatLine eat) override;\n  virtual bool ChangePage(')
+    for path in (ipc, source / 'WeaselIPC/WeaselClientImpl.h'):
+        replace(path, '  bool ChangePage(bool backward);',
+                '  bool EditPrediction(DWORD request);\n  bool ChangePage(bool backward);')
+    replace(source / 'WeaselIPC/WeaselClientImpl.cpp', 'bool ClientImpl::ChangePage(bool backward) {', '''bool Client::EditPrediction(DWORD request) {
+  return m_pImpl->EditPrediction(request);
+}
+
+bool ClientImpl::EditPrediction(DWORD request) {
+  return _Active() && _SendMessage(LINK_IPC_EDIT_PREDICTION, request, session_id) == 1;
+}
+
+bool ClientImpl::ChangePage(bool backward) {''')
+    shutil.copyfile(native / 'PredictionAction.h', source / 'RimeWithWeasel/PredictionAction.h')
+    replace(source / 'RimeWithWeasel/RimeWithWeasel.cpp', 'static RimeApi* rime_api;',
+            'static RimeApi* rime_api;\n#include "PredictionAction.h"')
+    # Hit-test the real Weasel layout, including DPI and reversed vertical lists.
+    # Only the passive popup is subclassed. Leave the ordinary panel handlers alone.
+    replace(source / 'WeaselUI/WeaselPanel.h', '  void RedrawWindow();', '''  void RedrawWindow();
+  int CandidateAt(POINT point) {
+    if (!m_layout || hide_candidates) return -1;
+    for (int i = 0; i < m_candidateCount && i < MAX_CANDIDATES_COUNT; ++i) {
+      CRect rect = m_layout->GetCandidateRect(i);
+      if (m_istorepos) rect.OffsetRect(0, m_offsetys[i]);
+      rect.InflateRect(DPI_SCALE(m_style.hilite_padding_x), DPI_SCALE(m_style.hilite_padding_y));
+      if (rect.PtInRect(point)) return i;
+    }
+    return -1;
+  }''')
+    replace(source / 'include/WeaselUI.h', '  bool GetIsReposition();',
+            '  HWND PanelWindow();\n  int CandidateAt(POINT point);\n  bool GetIsReposition();')
+    replace(source / 'WeaselUI/WeaselUI.cpp', 'bool UI::GetIsReposition() {', '''HWND UI::PanelWindow() {
+  return pimpl_ ? pimpl_->panel.m_hWnd : nullptr;
+}
+int UI::CandidateAt(POINT point) {
+  return pimpl_ ? pimpl_->panel.CandidateAt(point) : -1;
+}
+
+bool UI::GetIsReposition() {''')
+    replace(source / 'WeaselTSF/CandidateList.h', '  bool GetIsReposition() {', '''  HWND PanelWindow() { return _ui->PanelWindow(); }
+  int CandidateAt(POINT point) { return _ui->CandidateAt(point); }
+  const weasel::CandidateInfo& CurrentPage() { return _ui->ctx().cinfo; }
+  bool GetIsReposition() {''')
+    shutil.copyfile(native / 'PredictionMenu.h', source / 'WeaselTSF/PredictionMenu.h')
 
 
 def bypass_editor_shortcuts(source):
@@ -192,10 +273,11 @@ def bypass_editor_shortcuts(source):
   // The menu can take focus between X-down and X-up. Do not send either
   // half of a Windows chord (or the Windows key itself) to the engine.
   const bool system = key == VK_LWIN || key == VK_RWIN ||
-      (key < 256 && up && _linkSystemKey[key]) || _LinkSystemInput();
+      (key < 256 && up && _linkSystemKey[key]) || _linkMenuOpen || _LinkSystemInput();
   if (key < 256 && !up) _linkSystemKey[key] = system;
   if (system) {
-    if (_linkPredictionContext) _QueueLinkDismiss();
+    if (_linkPredictionContext && (!_linkMenuOpen || key == VK_LWIN || key == VK_RWIN))
+      _QueueLinkDismiss();
     _fTestKeyDownPending = _fTestKeyUpPending = FALSE;
     *eaten = FALSE;
     return true;

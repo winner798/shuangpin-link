@@ -28,6 +28,9 @@ void WeaselTSF::_StartLinkPrediction(TfEditCookie ec) {
     _linkPredictionAnchor->SetGravity(ec, TF_GRAVITY_BACKWARD, TF_GRAVITY_BACKWARD);
   }
   _StartUI();
+  HWND panel = _cand->PanelWindow();
+  if (panel && SetWindowSubclass(panel, _LinkPanelMessage, 1, reinterpret_cast<DWORD_PTR>(this)))
+    _linkPredictionPanel = panel;
   // Keep the pointer watcher on the TSF thread, even when the editor belongs
   // to another thread or offers no native focus window to subclass.
   if (GetCursorPos(&_linkPredictionCursor)) {
@@ -55,6 +58,19 @@ void WeaselTSF::_QueueLinkDismiss() {
 
 void WeaselTSF::_EndLinkPrediction(bool notifyEngine) {
   if (!_linkPredictionContext) return;
+  _linkPredictionRevision = 0;
+  _linkRightPressed = -1;
+  _linkPointerDeadline = 0;
+  if (_linkPredictionPanel) {
+    RemoveWindowSubclass(_linkPredictionPanel, _LinkPanelMessage, 1);
+    if (_linkMenuOpen) {
+      GUITHREADINFO info{};
+      info.cbSize = sizeof(info);
+      if (GetGUIThreadInfo(GetCurrentThreadId(), &info) && info.hwndMenuOwner == _linkPredictionPanel)
+        EndMenu();
+    }
+    _linkPredictionPanel = nullptr;
+  }
   if (_linkPredictionWatcher) {
     if (_linkPredictionTimer) KillTimer(_linkPredictionWatcher, _linkPredictionTimer);
     _linkPredictionTimer = 0;
@@ -98,12 +114,36 @@ LRESULT CALLBACK WeaselTSF::_LinkPointerMessage(HWND window, UINT message, WPARA
   if (message == WM_TIMER) {
     com_ptr<WeaselTSF> service(reinterpret_cast<WeaselTSF*>(owner));
     POINT cursor{};
-    if (wParam == service->_linkPredictionTimer && GetCursorPos(&cursor) &&
-        (cursor.x != service->_linkPredictionCursor.x || cursor.y != service->_linkPredictionCursor.y)) {
-      service->_linkDismissBeforeTyping = true;
-      service->_EndLinkPrediction(false);
-      service->_status.composing = false;
+    if (wParam != service->_linkPredictionTimer || service->_linkMenuOpen || !GetCursorPos(&cursor))
+      return 0;
+    const POINT previous = service->_linkPredictionCursor;
+    const auto now = GetTickCount64();
+    if (cursor.x == previous.x && cursor.y == previous.y) {
+      if (!service->_linkPointerDeadline || now < service->_linkPointerDeadline) return 0;
+    } else {
+      service->_linkPredictionCursor = cursor;
+      RECT panel{};
+      if (service->_linkPredictionPanel && GetWindowRect(service->_linkPredictionPanel, &panel)) {
+        if (PtInRect(&panel, cursor)) {
+          service->_linkPointerDeadline = 0;
+          return 0;
+        }
+        // Let the user cross the editor to reach a candidate. An approach
+        // that stops short of the panel still dismisses the prediction.
+        auto distance = [&panel](POINT p) {
+          const long long x = p.x < panel.left ? panel.left - p.x : p.x > panel.right ? p.x - panel.right : 0;
+          const long long y = p.y < panel.top ? panel.top - p.y : p.y > panel.bottom ? p.y - panel.bottom : 0;
+          return x * x + y * y;
+        };
+        if (!PtInRect(&panel, previous) && distance(cursor) <= distance(previous)) {
+          service->_linkPointerDeadline = now + 400;
+          return 0;
+        }
+      }
     }
+    service->_linkDismissBeforeTyping = true;
+    service->_EndLinkPrediction(false);
+    service->_status.composing = false;
     return 0;
   }
   return DefSubclassProc(window, message, wParam, lParam);

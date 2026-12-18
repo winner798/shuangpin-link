@@ -1,4 +1,4 @@
-local data = require("link_mobile_han_data")
+local data = require("link_han_data")
 local filter = {}
 
 local function single_han(text)
@@ -63,7 +63,7 @@ function filter.func(translation, env)
             local text = env.simplify:convert(ch)
             if not seen[text] then
                 seen[text] = true
-                yield(Candidate("link_mobile_han", 0, #input, text, ""))
+                yield(Candidate("link_han", 0, #input, text, ""))
             end
         end
     end

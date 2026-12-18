@@ -19,6 +19,92 @@ def apply_edit(path, before, after):
     path.write_text(text.replace(before, after, 1), encoding="utf-8")
 
 
+def prediction_actions(java):
+    api = java / "core/RimeApi.kt"
+    engine = java / "core/Rime.kt"
+    view = java / "ime/core/BaseInputView.kt"
+    for path in (api, engine, view):
+        package = "package com.osfans.trime." + ("ime.core" if path == view else "core") + "\n"
+        apply_edit(path, package, package + "\nimport com.osfans.trime.link.LinkPrediction")
+
+    before = "    suspend fun deleteCandidate("
+    apply_edit(api, before, """    suspend fun linkPrediction(idx: Int, text: String, global: Boolean): LinkPrediction?
+
+    suspend fun updateLinkPrediction(target: LinkPrediction, action: LinkPrediction.Action)
+
+""" + before)
+    response = "        hasLinkPrediction = response.candidates.candidates.isNotEmpty()"
+    apply_edit(engine, response, "        linkCandidateRevision++\n" + response)
+    before = "    override suspend fun deleteCandidate("
+    apply_edit(engine, before, """    private var linkCandidateRevision = 0L
+
+    private fun canEditLinkPrediction() = hasLinkPrediction && getRimeRawInput().isEmpty() &&
+        getRimeOption("link_vault_ready") && !getRimeOption("link_private")
+
+    override suspend fun linkPrediction(idx: Int, text: String, global: Boolean): LinkPrediction? = withRimeContext {
+        if (!canEditLinkPrediction() || idx !in 0 until LinkPrediction.LIMIT) return@withRimeContext null
+        // The expanded grid and compact bar provide absolute indices. Hardware-keyboard
+        // popups give page-local indices, so locate their unique text in the full menu.
+        val items = if (global) getRimeCandidates(idx, 2) else getRimeCandidates(0, LinkPrediction.LIMIT)
+        val slot = if (global) 0 else items.indexOfFirst { it.text == text }
+        if (items.getOrNull(slot)?.text != text) return@withRimeContext null
+        LinkPrediction(linkCandidateRevision, if (global) idx else slot, text, slot < items.lastIndex)
+    }
+
+    override suspend fun updateLinkPrediction(target: LinkPrediction, action: LinkPrediction.Action): Unit = withRimeContext {
+        if (target.revision != linkCandidateRevision || !canEditLinkPrediction() || !target.enabled(action) ||
+            getRimeCandidates(target.index, 1).firstOrNull()?.text != target.text) return@withRimeContext
+        val option = target.option(action)
+        setRimeOption(option, !getRimeOption(option))
+        emitResponse()
+    }
+
+""" + before)
+
+    # Reuse the native long-click listeners for the compact row, expanded grid, and popup.
+    # They consume the gesture and already cancel on drag; short taps keep their original path.
+    apply_edit(view, "                    handleRimeMessage(it)", """                    if (it is RimeMessage.PagedCandidatesMessage || it is RimeMessage.BulkCandidatesMessage) {
+                        dismissCandidateActionMenu()
+                    }
+                    handleRimeMessage(it)""")
+    apply_edit(view, "    private var candidateActionMenu: PopupMenu? = null",
+               "    private var candidateActionMenu: PopupMenu? = null\n    private var candidateActionJob: Job? = null")
+    apply_edit(view, """        candidateActionMenu?.dismiss()
+        candidateActionMenu = null
+        val highlightColor""", """        dismissCandidateActionMenu()
+        val highlightColor""")
+    apply_edit(view, """        service.lifecycleScope.launch {
+            InputFeedbackManager.keyPressVibrate(view, longPress = true)""", """        candidateActionJob = service.lifecycleScope.launch {
+            InputFeedbackManager.keyPressVibrate(view, longPress = true)
+            val passive = rime.run { hasLinkPrediction }
+            val target = if (passive) rime.runOnReady { linkPrediction(idx, text, global) } else null
+            if (!view.isAttachedToWindow || !view.isShown) return@launch""")
+    apply_edit(view, """                    menu.add(R.string.forget_this_word).setOnMenuItemClickListener {
+                        rime.runIfReady { deleteCandidate(idx, global) }
+                        true
+                    }""", """                    if (!passive) {
+                        menu.add(R.string.forget_this_word).setOnMenuItemClickListener {
+                            rime.runIfReady { deleteCandidate(idx, global) }
+                            true
+                        }
+                    } else if (target == null) {
+                        menu.add("当前无法管理联想词").isEnabled = false
+                    } else {
+                        for (action in LinkPrediction.Action.entries) {
+                            menu.add(action.title).apply {
+                                isEnabled = target.enabled(action)
+                                setOnMenuItemClickListener {
+                                    service.postRimeJob { updateLinkPrediction(target, action) }
+                                    true
+                                }
+                            }
+                        }
+                    }""")
+    apply_edit(view, "    fun dismissCandidateActionMenu() {", """    fun dismissCandidateActionMenu() {
+        candidateActionJob?.cancel()
+        candidateActionJob = null""")
+
+
 def apply_design(src, assets):
     app = src / "app/src/main"
     java = app / "java/com/osfans/trime"
@@ -280,6 +366,7 @@ def apply_design(src, assets):
             "val labelSize", "val labelFont", "val labelColor", "val highlightLabelColor", "val labelFg",
             "inSpanWith(labelFg",
         ))), encoding="utf-8")
+    prediction_actions(java)
     apply_edit(ime, "    private lateinit var clipboardLink: com.osfans.trime.link.ClipboardLink",
                "    private lateinit var clipboardLink: com.osfans.trime.link.ClipboardLink\n"
                "    internal val linkHistory get() = clipboardLink.history")

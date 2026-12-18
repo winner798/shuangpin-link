@@ -6,8 +6,9 @@
 // mouse handler returns. Reading the IPC response here cannot race a key event.
 class LinkCandidatePick final : public CEditSession {
  public:
-  LinkCandidatePick(WeaselTSF* service, ITfContext* context, size_t index, BSTR expected)
-      : CEditSession(service, context), index_(index), expected_(expected) {}
+  LinkCandidatePick(WeaselTSF* service, ITfContext* context, size_t index, BSTR expected,
+                    DWORD predictionEdit = 0)
+      : CEditSession(service, context), index_(index), expected_(expected), predictionEdit_(predictionEdit) {}
 
   STDMETHODIMP DoEditSession(TfEditCookie ec) override {
     auto& service = *_pTextService.p;
@@ -19,13 +20,20 @@ class LinkCandidatePick final : public CEditSession {
         FAILED(service._cand->GetString(static_cast<UINT>(index_), &current)) ||
         !current.m_str || expected_ != current.m_str)
       return S_FALSE;
-    if (!service.m_client.SelectCandidateOnCurrentPage(index_)) return S_FALSE;
+    if (predictionEdit_) {
+      if (!service._CanEditPrediction(HIWORD(predictionEdit_)) ||
+          !service.m_client.EditPrediction(predictionEdit_))
+        return S_FALSE;
+    } else if (!service.m_client.SelectCandidateOnCurrentPage(index_)) {
+      return S_FALSE;
+    }
     return service.DoEditSession(ec);
   }
 
  private:
   size_t index_;
   std::wstring expected_;
+  DWORD predictionEdit_;
 };
 
 void WeaselTSF::_SelectCandidateOnCurrentPage(size_t index) {
@@ -37,3 +45,5 @@ void WeaselTSF::_SelectCandidateOnCurrentPage(size_t index) {
   HRESULT result;
   _pEditSessionContext->RequestEditSession(_tfClientId, pick, TF_ES_ASYNC | TF_ES_READWRITE, &result);
 }
+
+#include "PredictionMenu.h"

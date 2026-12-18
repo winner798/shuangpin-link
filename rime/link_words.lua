@@ -7,6 +7,7 @@ local MAX_CONTINUATION_WORDS = 4
 local filter = {}
 local prediction_menu = require("link_prediction")
 local public_words = require("link_public_words")
+local priority = require("link_priority")
 
 local function is_han(code)
     return (code >= 0x3400 and code <= 0x9FFF) or (code >= 0xF900 and code <= 0xFAFF)
@@ -32,12 +33,17 @@ local function cache(key, value)
     rows[key] = value
 end
 
-local function read_choices(key)
+local function read_row(key)
     local row = rows[key]
     if not row then
         row = db:fetch(key) or ""
         cache(key, row)
     end
+    return row
+end
+
+local function read_choices(key)
+    local row = read_row(key)
     local items, today = {}, math.floor(os.time() / 86400)
     -- Old profiles have no day field. Age each alternative independently.
     for word, count, day in row:gmatch("([^:%s]+):(%d+)@?(%d*)") do
@@ -79,7 +85,7 @@ local function count_choice(key, word)
 end
 
 local function reset(env)
-    env.history, env.last_time, env.pending, env.suggestions = {}, nil, false, nil
+    env.history, env.last_time, env.pending, env.suggestions, env.menu = {}, nil, false, nil, nil
 end
 
 local function chinese_context(ctx)
@@ -141,7 +147,7 @@ local function remember(ctx, env)
     end
     if #env.history == MAX_CONTEXT_WORDS then table.remove(env.history, 1) end
     table.insert(env.history, text)
-    env.last_time, env.pending, env.suggestions = os.time(), true, nil
+    env.last_time, env.pending, env.suggestions, env.menu = os.time(), true, nil, nil
 end
 
 local function sequence_choices(context, direct)
@@ -171,9 +177,10 @@ local function continuations(ctx, env)
     env.suggestions = result
     if #history == 0 then return result end
     result.public = public_words.following(table.concat(history), history[#history])
+    if db then result.ranks = priority.parse(read_row("priority/" .. history[#history])) end
     if not learning(ctx, env) then return result end
     local function append(item)
-        if not result.counts[item.word] then
+        if result.ranks[item.word] ~= 0 and not result.counts[item.word] then
             table.insert(result.personal, item.word)
             result.counts[item.word] = item.count
         end
@@ -202,20 +209,85 @@ local function continuations(ctx, env)
     return result
 end
 
+-- Erase matching learned links as well as masking public/native duplicates.
+-- A deletion never touches the spelling-to-word counts or the user's dictionary.
+local function forget_prediction(history, word)
+    local function forget(key)
+        local row = read_row(key)
+        local keep = {}
+        for entry in row:gmatch("%S+") do
+            if entry:match("^([^:]+)") ~= word then keep[#keep + 1] = entry end
+        end
+        local value = table.concat(keep, " ")
+        if value ~= row and db:update(key, value) then cache(key, value) end
+    end
+    for _, context in ipairs(history_keys(history)) do
+        forget("after/" .. context)
+        forget("sequence/" .. context)
+    end
+    if #history >= 2 then forget("pair/" .. history[#history - 1] .. "/" .. history[#history]) end
+end
+
+local function open_menu(ctx)
+    local slot = Segment(0, 0)
+    slot.tags = Set({"placeholder", "link_personal"})
+    ctx.composition:push_back(slot)
+    ctx.input = ""
+end
+
+local function edit_prediction(ctx, env, name)
+    local action, slot = name:match("^link_predict_([a-z]+)_(%d+)$")
+    local index = tonumber(slot)
+    if not index or index > 255 or not db or not chinese_context(ctx) or ctx.input ~= ""
+        or not ctx:get_option("prediction") or not ctx:get_option("link_vault_ready") then return end
+    expire(env)
+    local anchor = env.history[#env.history]
+    if not anchor or not env.menu then return end
+    -- Rime invalidates its non-confirmed segment before delivering option
+    -- notifications. Use the exact deduplicated menu shown to the user.
+    local key = "priority/" .. anchor
+    local moved, row = priority.edit(env.menu, priority.parse(read_row(key)), action, index + 1)
+    if moved and db:update(key, row) then
+        cache(key, row)
+        if action == "delete" then forget_prediction(env.history, env.menu[index + 1]) end
+        env.menu, env.suggestions = moved, nil
+        if action == "pin" then index = 0
+        elseif action == "up" then index = index - 1
+        elseif action == "down" then index = index + 1 end
+    end
+    local segment = ctx.composition:back()
+    if segment then
+        if not (segment:has_tag("prediction") or segment:has_tag("link_personal")) then return end
+        ctx.composition:pop_back()
+    end
+    if #env.menu > 0 then
+        open_menu(ctx)
+        local refreshed = ctx.composition:back()
+        local page = env.engine.schema.page_size
+        local selected = math.min(index, #env.menu - 1)
+        if refreshed and selected >= page then refreshed.selected_index = selected - selected % page end
+    else
+        reset(env)
+        ctx.commit_history:push("thru", "")
+        ctx:clear()
+    end
+end
+
 function filter.init(env)
     reset(env)
     env.scheme = env.engine.schema.schema_id .. "/"
-    if env.engine.schema.config:get_bool("link_mobile_han/enabled") then
-        env.mobile_groups = require("link_mobile_han").groups_for(env.engine.schema)
-    end
+    env.han_groups = require("link_han").groups_for(env.engine.schema)
     env.enabled = env.engine.schema.config:get_bool("translator/enable_user_dict") ~= false
     if not db then db = require("link_vault").open(env.engine.context) end
     users = users + 1
     local ctx = env.engine.context
+    if db and not ctx:get_option("link_vault_ready") then ctx:set_option("link_vault_ready", true) end
     env.commit = ctx.commit_notifier:connect(function(context) remember(context, env) end)
     env.option = ctx.option_update_notifier:connect(function(context, name)
         if name == "link_unlock" and not db then
             db = require("link_vault").open(context,os.getenv("SHUANGPIN_HABITS_KEY"))
+        elseif name:sub(1, 13) == "link_predict_" then
+            edit_prediction(context, env, name)
         elseif name == "link_dismiss_prediction" then
             if not prediction_menu.dismiss(context) and context.input == "" then reset(env) end
         elseif name == "link_new_editor" or name == "link_private" or name == "incognito_mode" or name == "ascii_mode" then
@@ -228,17 +300,15 @@ function filter.init(env)
         elseif name == "link_break" then reset(env) end
     end)
     env.update = ctx.update_notifier:connect(function(context)
-        if not env.pending or context.input ~= "" then return end
+        if context.input ~= "" then env.menu = nil return end
+        if not env.pending then return end
         env.pending = false
         if not chinese_context(context) or not context:get_option("prediction")
            or not context.composition:empty() then return end
         local suggestions = continuations(context, env)
         if #suggestions.personal == 0 and #suggestions.public == 0 then return end
         -- predict.db doesn't create a placeholder for every word in the other sources.
-        local slot = Segment(0, 0)
-        slot.tags = Set({"placeholder", "link_personal"})
-        context.composition:push_back(slot)
-        context.input = ""
+        open_menu(context)
     end)
 end
 
@@ -263,12 +333,18 @@ function filter.func(translation, env)
     local kind = first:get_genuine().type
     if kind == "prediction" or kind == "link_anchor" then
         if not chinese_context(ctx) or not ctx:get_option("prediction") then return end
-        local seen = {}
+        if env.menu and kind == "link_anchor" then
+            for _, word in ipairs(env.menu) do
+                yield(Candidate("prediction", first.start, first._end, word, ""))
+            end
+            return
+        end
+        local seen, words = {}, {}
         local suggestions = continuations(ctx, env)
         local function offer(word)
             if not seen[word] then
                 seen[word] = true
-                yield(Candidate("prediction", first.start, first._end, word, ""))
+                words[#words + 1] = word
             end
         end
         for i, word in ipairs(suggestions.personal) do
@@ -279,8 +355,7 @@ function filter.func(translation, env)
         local native = 0
         while cand do
             if chinese_word(cand.text) and not seen[cand.text] then
-                seen[cand.text] = true
-                yield(cand)
+                offer(cand.text)
                 native = native + 1
                 if native == 2 then
                     for _, word in ipairs(suggestions.personal) do offer(word) end
@@ -290,6 +365,14 @@ function filter.func(translation, env)
         end
         if native < 2 then
             for _, word in ipairs(suggestions.personal) do offer(word) end
+        end
+        local anchor = env.history[#env.history]
+        if anchor then
+            words = priority.order(words, suggestions.ranks or {}, utf8.len(anchor) == 1)
+        end
+        env.menu = words
+        for _, word in ipairs(words) do
+            yield(Candidate("prediction", first.start, first._end, word, ""))
         end
         return
     end
@@ -316,7 +399,7 @@ function filter.func(translation, env)
         end
         -- Reintroduce previously selected characters beyond the native learning
         -- window, using the same contextual score as candidates near the front.
-        local group = env.mobile_groups and env.mobile_groups[input]
+        local group = env.han_groups and env.han_groups[input]
         if group and ctx.caret_pos == #input then
             local present = {}
             for _, item in ipairs(ranked) do present[item.candidate.text] = true end
@@ -329,7 +412,7 @@ function filter.func(translation, env)
             table.sort(extras)
             for _, word in ipairs(extras) do
                 ranked[#ranked + 1] = {
-                    candidate = Candidate("link_mobile_han", 0, #input, word, ""),
+                    candidate = Candidate("link_han", 0, #input, word, ""),
                     index = #ranked + 1, count = counts[word] + 2 * math.min(4, contextual[word] or 0),
                 }
             end
