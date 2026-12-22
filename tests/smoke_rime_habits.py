@@ -61,6 +61,9 @@ function filter.init(env)
         local old = LevelDb("link_habits/choices")
         assert(old:open())
         assert(old:update("after/加密迁移样本","迁移联想样本:9"))
+        local today = math.floor(os.time() / 86400)
+        assert(old:update("after/沙湾值守", "很早的安排:6@" .. (today - 121)
+            .. " 旧记录:3@" .. (today - 14) .. " 新记录:3@" .. (today - 1)))
         old:close()
     end"""
         script.write_text(script.read_text(encoding="utf-8").replace("function filter.init(env)",seed),
@@ -76,7 +79,9 @@ function filter.init(env)
         "春汛\tzzql\t99999\n春讯\tzzql\t99998\n"
         "山麓观测小组今天下午汇报栖息地夜间监测结果\tzzqm\t99999\n"
         "山麓观测小组今天下午\tzzqn\t99999\n"
-        "棠\tzzqo\t99999\n丽\tzzqp\t99999\n")
+        "棠\tzzqo\t99999\n丽\tzzqp\t99999\n"
+        "秋野渡口\tzzqr\t99999\n渡口\tzzqs\t99999\n银松匣\tzzqt\t99999\n"
+        "旧港\tzzqu\t99999\n海图筒\tzzqv\t99999\n沙湾值守\tzzqw\t99999\n")
     (user / "custom_phrase.txt").write_text(phrases, encoding="utf-8")
     if args.memory_phase:
         (user / "custom_phrase_double.txt").write_text(phrases, encoding="utf-8")
@@ -252,6 +257,9 @@ def run_suite(user):
                 assert menu()[0] == expected and middle[1] in menu(), (schema, menu())
                 choose_prediction(ord("1"), 0)
 
+            new_editor()
+            enter("zzqw", "沙湾值守")
+            assert menu()[:2] == ["新记录", "旧记录"] and "很早的安排" not in menu(), menu()
             # Four familiar alternatives for a public trigger must fit on page one.
             favorites = (("zzqc", "纸鹤锚点"), ("zzqd", "紫瓷圆盘"),
                          ("zzqg", "新式陶灯"), ("zzqh", "流光玻璃"))
@@ -418,11 +426,38 @@ def run_suite(user):
             enter("zzqg", "新式陶灯")
             for part in middle:
                 enter(*part)
-            assert menu()[0] == "纸鹤锚点", menu()
+            assert menu()[0] == "纸鹤锚点" and "紫瓷圆盘" not in menu(), menu()
         new_editor()
         enter("zzqi", "晚些")
         enter("zzqj", "安排")
         assert menu()[0] == "紫瓷圆盘", menu()
+        # An incomplete commit boundary is usable after repeated evidence, and a
+        # full matching context can override a more frequent ambiguous suffix.
+        for previous in range(2):
+            new_editor()
+            enter("zzqr", "秋野渡口")
+            enter("zzqt", "银松匣")
+            new_editor()
+            enter("zzqs", "渡口")
+            if previous:
+                assert menu()[0] == "银松匣", menu()
+            else:
+                assert "银松匣" not in menu(), menu()
+        new_editor()
+        enter("zzqu", "旧港")
+        enter("zzqs", "渡口")
+        enter("zzqv", "海图筒")
+        new_editor()
+        enter("zzqu", "旧港")
+        enter("zzqs", "渡口")
+        assert menu()[0] == "海图筒" and "银松匣" not in menu(), menu()
+        new_editor()
+        enter("zzqr", "秋野渡口")
+        assert menu()[0] == "银松匣", menu()
+        assert "银松匣" not in change_prediction("delete", 0)
+        new_editor()
+        enter("zzqs", "渡口")
+        assert menu()[0] == "银松匣", menu()
         # Global frequency favors one homophone. Inside a learned collocation the other wins.
         for _ in range(3):
             new_editor()

@@ -3,7 +3,8 @@
 local db, users = nil, 0
 local MAX_CHOICES, MAX_CHARS, TIMEOUT = 16, 32, 90
 local MAX_CONTEXT_WORDS, MAX_CONTEXT_CHARS = 6, 32
-local MAX_CONTINUATION_WORDS = 4
+local MAX_CONTINUATION_WORDS, MAX_SUFFIX_CHARS = 4, 6
+local RECENT_DAYS = 14
 local filter = {}
 local prediction_menu = require("link_prediction")
 local public_words = require("link_public_words")
@@ -47,13 +48,15 @@ local function read_choices(key)
     local items, today = {}, math.floor(os.time() / 86400)
     -- Old profiles have no day field. Age each alternative independently.
     for word, count, day in row:gmatch("([^:%s]+):(%d+)@?(%d*)") do
-        local seen = math.min(tonumber(day) or today, today)
-        local periods = math.floor((today - seen) / 60)
-        local weight = math.floor(tonumber(count) / 2 ^ periods)
+        local seen, frequency = math.min(tonumber(day) or today, today), tonumber(count)
+        local weight = math.floor(frequency / 2 ^ math.floor((today - seen) / 60))
         if weight > 0 then
             local i = #items + 1
-            while i > 1 and items[i - 1].count < weight do i = i - 1 end
-            table.insert(items, i, {word = word, count = weight, day = seen + periods * 60})
+            while i > 1 and (items[i - 1].count < weight
+                  or (items[i - 1].count == weight and items[i - 1].day < seen)) do
+                i = i - 1
+            end
+            table.insert(items, i, {word = word, count = weight, frequency = frequency, day = seen})
         end
     end
     return items
@@ -72,11 +75,12 @@ local function count_choice(key, word)
     local at = 1
     while at <= #items and items[at].count > count do at = at + 1 end
     -- Preserve room for recently seen alternatives even when the list is full.
-    table.insert(items, math.min(at, MAX_CHOICES), {word = word, count = count})
+    local today = math.floor(os.time() / 86400)
+    table.insert(items, math.min(at, MAX_CHOICES), {word = word, frequency = count, day = today})
     local parts = {}
     for i = 1, math.min(#items, MAX_CHOICES) do
         local entry = items[i]
-        parts[i] = entry.word .. ":" .. entry.count .. "@" .. (entry.day or math.floor(os.time() / 86400))
+        parts[i] = entry.word .. ":" .. entry.frequency .. "@" .. entry.day
     end
     local value = table.concat(parts, " ")
     if value ~= rows[key] then
@@ -115,10 +119,29 @@ local function history_keys(history, last)
     return keys
 end
 
+-- Include short suffixes whose first character falls inside a committed word.
+-- Keep their evidence separate from transitions observed at an actual boundary.
+local function context_keys(history)
+    local keys, boundaries = history_keys(history), {}
+    for _, key in ipairs(keys) do boundaries[key] = true end
+    local longest = keys[1]
+    if not longest then return keys, boundaries end
+    for length = 2, math.min(MAX_SUFFIX_CHARS, utf8.len(longest) - 1) do
+        local suffix = longest:sub(utf8.offset(longest, -length))
+        if not boundaries[suffix] then keys[#keys + 1] = suffix end
+    end
+    -- All keys end at the same character, so byte length preserves suffix order.
+    table.sort(keys, function(a, b) return #a > #b end)
+    return keys, boundaries
+end
+
 -- A→B→C and A→B→C→D can later offer BC and BCD after A. Keep this
 -- evidence separate from direct picks so one incidental run is never suggested.
 local function learn_continuations(history, text)
-    for _, context in ipairs(history_keys(history)) do count_choice("after/" .. context, text) end
+    local keys, boundaries = context_keys(history)
+    for _, context in ipairs(keys) do
+        count_choice((boundaries[context] and "after/" or "suffix/") .. context, text)
+    end
     local continuation = text
     for last = #history - 1, math.max(1, #history - MAX_CONTINUATION_WORDS + 1), -1 do
         continuation = history[last + 1] .. continuation
@@ -162,10 +185,60 @@ local function sequence_choices(context, direct)
         if tail and tail.count >= 2 then
             local phrase = next_word.word .. tail.word
             if utf8.len(phrase) <= MAX_CHARS then
-                choices[1] = {word = phrase, count = math.min(next_word.count, tail.count)}
+                choices[1] = {
+                    word = phrase, count = math.min(next_word.count, tail.count),
+                    day = math.min(next_word.day, tail.day),
+                }
             end
         end
     end
+    return choices
+end
+
+local function context_choices(context, boundary, ranks, legacy, single_anchor)
+    local choices, by_word = {}, {}
+    local function add(items, confirmed, sequence, distinct)
+        for _, item in ipairs(items) do
+            if ranks[item.word] ~= 0 then
+                local previous = by_word[item.word]
+                if previous then
+                    if distinct then
+                        previous.count = previous.count + item.count
+                    else
+                        previous.count = math.max(previous.count, item.count)
+                    end
+                    previous.day = math.max(previous.day, item.day)
+                    previous.confirmed = previous.confirmed or confirmed
+                    previous.sequence = previous.sequence or sequence
+                else
+                    item.confirmed, item.sequence = confirmed, sequence
+                    item.order = #choices + 1
+                    by_word[item.word] = item
+                    choices[item.order] = item
+                end
+            end
+        end
+    end
+    local direct = read_choices("after/" .. context)
+    local sequences = sequence_choices(context, direct)
+    add(direct, boundary, false)
+    local length = utf8.len(context)
+    if length >= 2 and length <= MAX_SUFFIX_CHARS then
+        add(read_choices("suffix/" .. context), false, false, true)
+    end
+    add(sequences, false, true)
+    if legacy then add(read_choices(legacy), true, false) end
+    table.sort(choices, function(a, b)
+        if a.count ~= b.count then return a.count > b.count end
+        if a.sequence ~= b.sequence then return a.sequence end
+        if single_anchor and a.count == 1 then
+            local a_single, b_single = utf8.len(a.word) == 1, utf8.len(b.word) == 1
+            if a_single ~= b_single then return a_single end
+        end
+        if a.day ~= b.day then return a.day > b.day end
+        if a.confirmed ~= b.confirmed then return a.confirmed end
+        return a.order < b.order
+    end)
     return choices
 end
 
@@ -176,35 +249,47 @@ local function continuations(ctx, env)
     local result = {personal = {}, counts = {}, public = {}}
     env.suggestions = result
     if #history == 0 then return result end
-    result.public = public_words.following(table.concat(history), history[#history])
-    if db then result.ranks = priority.parse(read_row("priority/" .. history[#history])) end
+    local anchor = history[#history]
+    result.public, result.public_length, result.public_curated = public_words.following(table.concat(history), anchor)
+    if db then result.ranks = priority.parse(read_row("priority/" .. anchor)) end
     if not learning(ctx, env) then return result end
+    local single_anchor = utf8.len(anchor) == 1
     local function append(item)
-        if result.ranks[item.word] ~= 0 and not result.counts[item.word] then
+        if not result.counts[item.word] then
             table.insert(result.personal, item.word)
             result.counts[item.word] = item.count
         end
     end
-    for _, context in ipairs(history_keys(history)) do
-        if #history >= 2 and context == history[#history] then
-            -- Keep exact pairs from 0.4.1 ahead of the one-word fallback.
-            for _, item in ipairs(read_choices("pair/" .. history[#history - 1] .. "/" .. context)) do
+    local keys, boundaries = context_keys(history)
+    local previous = history[#history - 1]
+    local recent = math.floor(os.time() / 86400) - RECENT_DAYS
+    for _, context in ipairs(keys) do
+        local legacy = previous and context == previous .. anchor and "pair/" .. previous .. "/" .. anchor
+        local choices = context_choices(context, boundaries[context] == true, result.ranks, legacy, single_anchor)
+        local repeated = choices[1] and choices[1].count >= 2
+        -- Make a little room for recent exact picks, while requiring repeated
+        -- evidence when either side used a different commit boundary.
+        local limit = repeated and 1 or 2
+        local one_offs = 0
+        for _, item in ipairs(choices) do
+            if item.count >= 2 then
                 append(item)
+            elseif item.confirmed and one_offs < limit
+                  and (not repeated or item.day >= recent or (single_anchor and utf8.len(item.word) == 1)) then
+                append(item)
+                one_offs = one_offs + 1
             end
         end
-        local direct = read_choices("after/" .. context)
-        local sequences = sequence_choices(context, direct)
-        local index = 1
-        for _, item in ipairs(sequences) do
-            if item.count < 2 then break end
-            -- With equal evidence prefer the continuation that saves another pick.
-            while direct[index] and direct[index].count > item.count do
-                append(direct[index])
-                index = index + 1
-            end
-            append(item)
+        if #result.personal > 0 then
+            result.personal_length = utf8.len(context)
+            break
         end
-        for i = index, #direct do append(direct[i]) end
+    end
+    if next(result.ranks) then
+        -- A pinned or moved option can still be relevant to its immediate anchor.
+        for _, item in ipairs(read_choices("after/" .. anchor)) do
+            if (result.ranks[item.word] or 0) > 0 then append(item) end
+        end
     end
     return result
 end
@@ -221,6 +306,8 @@ local function forget_prediction(history, word)
         local value = table.concat(keep, " ")
         if value ~= row and db:update(key, value) then cache(key, value) end
     end
+    -- Inferred suffix rows can cover other anchors. Mask their output only for
+    -- this anchor, through the existing priority row.
     for _, context in ipairs(history_keys(history)) do
         forget("after/" .. context)
         forget("sequence/" .. context)
@@ -341,34 +428,42 @@ function filter.func(translation, env)
         end
         local seen, words = {}, {}
         local suggestions = continuations(ctx, env)
+        local ranks = suggestions.ranks or {}
         local function offer(word)
-            if not seen[word] then
+            if not seen[word] and ranks[word] ~= 0 then
                 seen[word] = true
                 words[#words + 1] = word
+                return true
             end
+            return false
         end
-        for i, word in ipairs(suggestions.personal) do
-            if i <= 2 or suggestions.counts[word] >= 2 then offer(word) end
+        local personal_first = not (suggestions.public_curated and suggestions.personal_length
+            and suggestions.public_length > suggestions.personal_length)
+        if personal_first then
+            for _, word in ipairs(suggestions.personal) do offer(word) end
         end
         for _, word in ipairs(suggestions.public) do offer(word) end
+        if not personal_first then
+            for _, word in ipairs(suggestions.personal) do
+                if suggestions.counts[word] >= 2 or (ranks[word] or 0) > 0 then offer(word) end
+            end
+        end
         local cand = first
         local native = 0
-        while cand do
-            if chinese_word(cand.text) and not seen[cand.text] then
-                offer(cand.text)
+        local native_limit = #words == 0 and 6 or 3
+        if suggestions.public_curated and suggestions.public_length > utf8.len(env.history[#env.history]) then
+            native_limit = 0
+        end
+        while cand and native < native_limit do
+            if chinese_word(cand.text) and offer(cand.text) then
                 native = native + 1
-                if native == 2 then
-                    for _, word in ipairs(suggestions.personal) do offer(word) end
-                end
+                if native == native_limit then break end
             end
             cand = iter(stream)
         end
-        if native < 2 then
-            for _, word in ipairs(suggestions.personal) do offer(word) end
-        end
         local anchor = env.history[#env.history]
         if anchor then
-            words = priority.order(words, suggestions.ranks or {}, utf8.len(anchor) == 1)
+            words = priority.order(words, ranks, utf8.len(anchor) == 1)
         end
         env.menu = words
         for _, word in ipairs(words) do

@@ -21,10 +21,14 @@ class PublicContinuationsTest(unittest.TestCase):
             )
             phrases.write_text("", encoding="utf-8")
             self.assertEqual(build_index([lexicon], phrases, data), 1)
-            self.assertIn('["空气"] = "质量 污染"', data.read_text("utf-8"))
+            dictionary, curated = data.read_text("utf-8").split("  curated = {")
+            self.assertIn('["空气"] = "质量 污染"', dictionary)
+            self.assertNotIn('["空气"]', curated)
             phrases.write_text("空气\t清新\t质量\n", encoding="utf-8")
-            build_index([lexicon], phrases, data)
-            self.assertIn('["空气"] = "清新 质量 污染"', data.read_text("utf-8"))
+            self.assertEqual(build_index([lexicon], phrases, data), 1)
+            dictionary, curated = data.read_text("utf-8").split("  curated = {")
+            self.assertNotIn('["空气"]', dictionary)
+            self.assertIn('["空气"] = "清新 质量 污染"', curated)
 
     def test_curated_rows_are_unique_and_well_formed(self):
         with TemporaryDirectory() as tmp:
@@ -34,3 +38,24 @@ class PublicContinuationsTest(unittest.TestCase):
             phrases.write_text("空气\t清新\n空气\t污染\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "duplicate:2"):
                 build_index([], phrases, out)
+
+    def test_curated_contexts_can_be_longer_and_complete_a_single_character(self):
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp) / "data"
+            build_index([], ROOT / "rime/public_continuations.tsv", out)
+            data = out.read_text("utf-8")
+            self.assertIn('["今天下雨出门记得"] = "带伞 路上小心"', data)
+            self.assertIn('["你到家了给我"] = "发个消息 回个电话"', data)
+            self.assertIn('["明天下班后"] = "有空吗 一起吃饭"', data)
+            self.assertIn('["如果方便的话请"] = "发一下地址 确认一下时间"', data)
+            self.assertIn('["录取通知"] = "书 什么时候发"', data)
+
+    def test_curated_contexts_reject_single_characters_and_overlong_rows(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            phrases, out = root / "phrases", root / "data"
+            for prefix in ("我", "如果方便的话请给我一份"):
+                with self.subTest(prefix=prefix):
+                    phrases.write_text(f"{prefix}\t文件\n", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "phrases:1"):
+                        build_index([], phrases, out)

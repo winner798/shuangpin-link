@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -13,6 +14,8 @@ internal static class WindowsUpdate
 {
     const int MaxManifestBytes = 16 * 1024;
     const long MaxInstallerBytes = 300L * 1024 * 1024;
+    const int InstallerRangeBytes = 4 * 1024 * 1024;
+    static readonly TimeSpan BodyIdleTimeout = TimeSpan.FromSeconds(8);
     const int MaxRedirects = 5;
     const string Platform = "windows-x64";
     const string InstallerName = "ShuangpinLinkSetup.exe";
@@ -24,7 +27,7 @@ internal static class WindowsUpdate
     {
         "github.com", "api.github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"
     };
-    static readonly HttpClient Http = CreateClient(true);
+    static readonly Lazy<HttpClient> Http = new(() => CreateClient(true));
     static readonly Lazy<HttpClient> Direct = new(() => CreateClient(false));
     static HttpClient CreateClient(bool proxy) => new(new SocketsHttpHandler
     {
@@ -55,7 +58,7 @@ internal static class WindowsUpdate
         ?? throw new InvalidDataException("缺少更新配置。");
 
     static async Task<HttpResponseMessage> Open(HttpClient client, Uri address, CancellationToken cancel,
-        long offset = 0, bool json = false)
+        RangeHeaderValue? range = null, bool json = false, Action<Uri>? resolved = null)
     {
         for (int redirects = 0; ; redirects++)
         {
@@ -68,9 +71,13 @@ internal static class WindowsUpdate
             request.Headers.Accept.ParseAdd(json ? "application/vnd.github+json" : "application/octet-stream");
             request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
             request.Headers.AcceptEncoding.ParseAdd("identity");
-            if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
+            request.Headers.Range = range;
             var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false);
-            if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308)) return response;
+            if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308))
+            {
+                if (response.IsSuccessStatusCode) resolved?.Invoke(address);
+                return response;
+            }
 
             using (response)
             {
@@ -82,12 +89,17 @@ internal static class WindowsUpdate
         }
     }
 
+    static void EnsureGitHubSuccess(HttpResponseMessage response)
+    {
+        if (response.StatusCode == HttpStatusCode.Forbidden && (response.Headers.RetryAfter is not null ||
+            response.Headers.TryGetValues("X-RateLimit-Remaining", out var remaining) && remaining.Contains("0")))
+            throw new HttpRequestException("GitHub 匿名请求额度已用完。", null, HttpStatusCode.TooManyRequests);
+        response.EnsureSuccessStatusCode();
+    }
+
     static async Task<byte[]> ReadBounded(HttpResponseMessage response, int limit, CancellationToken cancel)
     {
-        if (response.StatusCode == System.Net.HttpStatusCode.Forbidden &&
-            response.Headers.TryGetValues("X-RateLimit-Remaining", out var remaining) && remaining.Contains("0"))
-            throw new HttpRequestException("GitHub 匿名请求额度已用完。", null, System.Net.HttpStatusCode.TooManyRequests);
-        response.EnsureSuccessStatusCode();
+        EnsureGitHubSuccess(response);
         if (response.Content.Headers.ContentLength > limit) throw new InvalidDataException("更新信息过大。");
         using var body = await response.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false);
         var buffer = new byte[limit + 1];
@@ -119,24 +131,24 @@ internal static class WindowsUpdate
         error is OperationCanceledException or HttpRequestException or IOException;
 
     internal static Task<WindowsRelease?> Check(CancellationToken cancel, bool direct = false, Action? fallback = null) =>
-        CheckWith(direct ? Direct.Value : Http, cancel, fallback);
+        CheckWith(direct ? Direct.Value : Http.Value, cancel, fallback);
 
     internal static async Task<WindowsRelease?> CheckWith(HttpClient client, CancellationToken cancel, Action? fallback = null)
     {
         // Bound the whole check, including redirects and slow response bodies.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        deadline.CancelAfter(TimeSpan.FromSeconds(32));
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
         bool limited = false;
         for (int attempt = 0; ; attempt++)
         {
             using var step = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-            step.CancelAfter(TimeSpan.FromSeconds(attempt == 1 ? 15 : 8));
+            step.CancelAfter(TimeSpan.FromSeconds(attempt == 1 ? 9 : 5));
             try
             {
-                var uri = attempt == 1 ? await ApiAsset(client, null, step.Token)
+                var uri = attempt == 1 ? await ApiAsset(client, null, step.Token).ConfigureAwait(false)
                     : new Uri(ReleasesBase + "latest/download/" + ManifestName);
-                using var response = await Open(client, uri, step.Token);
-                var bytes = await ReadBounded(response, MaxManifestBytes, step.Token);
+                using var response = await Open(client, uri, step.Token).ConfigureAwait(false);
+                var bytes = await ReadBounded(response, MaxManifestBytes, step.Token).ConfigureAwait(false);
                 return VerifyManifest(bytes);
             }
             catch (Exception error) when (!deadline.IsCancellationRequested && SwitchEndpoint(error))
@@ -148,30 +160,97 @@ internal static class WindowsUpdate
                     throw;
                 }
                 if (attempt == 0) fallback?.Invoke();
-                else await Task.Delay(350, deadline.Token);
+                else await Task.Delay(250, deadline.Token).ConfigureAwait(false);
             }
         }
     }
 
-    internal static async Task<HttpResponseMessage> OpenInstaller(HttpClient client, string version, long offset,
-        CancellationToken cancel, bool preferApi = false)
+    sealed class InstallerSource(HttpClient client, string version, int rangeBytes)
     {
-        if (version.Length > 40 || !VersionName.IsMatch(version)) throw new InvalidDataException("更新版本信息无效。");
-        for (int attempt = 0; ; attempt++)
+        readonly Uri release = new(ReleasesBase + $"download/v{version}/{InstallerName}");
+        Uri? asset;
+        Uri? resolved;
+        byte[]? prefetchBuffer;
+        bool useApi = true;
+        bool apiUnavailable;
+        bool apiLimited;
+
+        public bool ApiLimited => apiLimited;
+
+        public void SwitchRoute()
+        {
+            resolved = null;
+            useApi = !useApi && !apiUnavailable;
+        }
+
+        public async Task<HttpResponseMessage> OpenRange(long from, long to, CancellationToken cancel)
         {
             using var step = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-            step.CancelAfter(TimeSpan.FromSeconds(15));
+            step.CancelAfter(TimeSpan.FromSeconds(useApi && resolved is null && asset is null ? 8 : 5));
             try
             {
-                bool api = attempt == 0 ? preferApi : !preferApi;
-                var uri = api ? await ApiAsset(client, version, step.Token).ConfigureAwait(false)
-                    : new Uri(ReleasesBase + $"download/v{version}/{InstallerName}");
-                var response = await Open(client, uri, step.Token, offset).ConfigureAwait(false);
-                if (response.IsSuccessStatusCode) return response;
-                using (response)
-                    throw new HttpRequestException("GitHub 安装包请求失败。", null, response.StatusCode);
+                var uri = resolved ?? (useApi
+                    ? asset ??= await ApiAsset(client, version, step.Token).ConfigureAwait(false)
+                    : release);
+                return await OpenRangeAt(uri, from, to, step.Token, address =>
+                {
+                    if (address.IdnHost is "release-assets.githubusercontent.com" or "objects.githubusercontent.com")
+                        resolved = address;
+                }).ConfigureAwait(false);
             }
-            catch (Exception error) when (attempt == 0 && !cancel.IsCancellationRequested && SwitchEndpoint(error)) { }
+            catch (HttpRequestException error) when (useApi && resolved is null &&
+                error.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.NotFound)
+            {
+                apiUnavailable = true;
+                apiLimited = error.StatusCode == HttpStatusCode.TooManyRequests;
+                throw;
+            }
+        }
+
+        public Task<ReadOnlyMemory<byte>>? Prefetch(long from, long to, long size, CancellationToken cancel) => resolved is { } address
+            ? PrefetchRange(address, from, to, size, cancel) : null;
+
+        async Task<ReadOnlyMemory<byte>> PrefetchRange(Uri address, long from, long to, long size, CancellationToken cancel)
+        {
+            using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            idle.CancelAfter(TimeSpan.FromSeconds(5));
+            try
+            {
+                using var response = await OpenRangeAt(address, from, to, idle.Token).ConfigureAwait(false);
+                if (response.StatusCode != HttpStatusCode.PartialContent) return ReadOnlyMemory<byte>.Empty;
+                ValidateInstallerResponse(response, from, to, size);
+                idle.CancelAfter(BodyIdleTimeout);
+                using var body = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
+                var bytes = (prefetchBuffer ??= new byte[rangeBytes]).AsMemory(0, (int)(to - from + 1));
+                int offset = 0;
+                while (offset < bytes.Length)
+                {
+                    int count = await ReadInstaller(body, bytes[offset..], idle).ConfigureAwait(false);
+                    offset += count;
+                }
+                if (response.Content.Headers.ContentLength is null)
+                    await EnsureInstallerEnd(body, idle).ConfigureAwait(false);
+                return bytes;
+            }
+            catch (Exception error) when (SwitchEndpoint(error) || error is InvalidDataException)
+            { return ReadOnlyMemory<byte>.Empty; }
+        }
+
+        async Task<HttpResponseMessage> OpenRangeAt(Uri address, long from, long to, CancellationToken cancel,
+            Action<Uri>? resolve = null)
+        {
+            var response = await Open(client, address, cancel, new RangeHeaderValue(from, to), resolved: resolve)
+                .ConfigureAwait(false);
+            try
+            {
+                EnsureGitHubSuccess(response);
+                return response;
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
         }
     }
 
@@ -218,10 +297,7 @@ internal static class WindowsUpdate
         await using (var file = new FileStream(partial, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None,
             bufferSize: 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
         {
-            var client = direct ? Direct.Value : Http;
-            int attempts = 0;
-            await DownloadTo(file, release, (offset, token) => OpenInstaller(client, version, offset, token, attempts++ % 2 != 0),
-                cancel, progress).ConfigureAwait(false);
+            await DownloadTo(file, release, direct ? Direct.Value : Http.Value, cancel, progress).ConfigureAwait(false);
         }
 
         cancel.ThrowIfCancellationRequested();
@@ -239,65 +315,126 @@ internal static class WindowsUpdate
         }
     }
 
-    internal static async Task DownloadTo(Stream file, WindowsRelease release,
-        Func<long, CancellationToken, Task<HttpResponseMessage>> open, CancellationToken cancel,
-        IProgress<UpdateDownloadProgress>? progress = null)
+    internal static async Task DownloadTo(Stream file, WindowsRelease release, HttpClient client, CancellationToken cancel,
+        IProgress<UpdateDownloadProgress>? progress = null, int rangeBytes = InstallerRangeBytes)
     {
+        string version = release.Version.VersionName;
+        if (version.Length > 40 || !VersionName.IsMatch(version) || release.Size is <= 0 or > MaxInstallerBytes)
+            throw new InvalidDataException("更新包信息无效。");
+
+        if (rangeBytes is <= 0 or > InstallerRangeBytes) throw new ArgumentOutOfRangeException(nameof(rangeBytes));
+        var source = new InstallerSource(client, version, rangeBytes);
         if (file.Length > release.Size) file.SetLength(0);
         var buffer = new byte[128 * 1024];
         long nextReport = 0;
-        for (int failures = 0; file.Length < release.Size;)
+        bool started = false;
+        int failures = 0;
+        while (file.Length < release.Size)
         {
             cancel.ThrowIfCancellationRequested();
-            using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-            idle.CancelAfter(TimeSpan.FromSeconds(45));
             long offset = file.Length;
+            long end = Math.Min(offset + rangeBytes, release.Size) - 1;
+            using var lookAhead = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            Task<ReadOnlyMemory<byte>>? next = null;
             try
             {
-                using var response = await open(offset, idle.Token).ConfigureAwait(false);
-                response.EnsureSuccessStatusCode();
-                var headers = response.Content.Headers;
-                if (response.StatusCode == System.Net.HttpStatusCode.OK)
+                using (var response = await source.OpenRange(offset, end, cancel).ConfigureAwait(false))
                 {
-                    if (offset > 0) file.SetLength(0); // A server that ignores Range returned the complete file.
-                    offset = 0;
-                }
-                else if (response.StatusCode != System.Net.HttpStatusCode.PartialContent ||
-                    headers.ContentRange is not { Unit: "bytes" } range || range.From != offset ||
-                    range.To != release.Size - 1 || range.Length != release.Size)
-                    throw new InvalidDataException("续传范围与发布信息不一致。");
-
-                if (headers.ContentLength is long length && length != release.Size - offset ||
-                    headers.ContentEncoding.Any(encoding => !encoding.Equals("identity", StringComparison.OrdinalIgnoreCase)))
-                    throw new InvalidDataException("安装包长度或编码与发布信息不一致。");
-
-                file.Position = offset;
-                progress?.Report(new UpdateDownloadProgress(offset));
-                using var body = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
-                while (file.Position < release.Size)
-                {
-                    idle.CancelAfter(TimeSpan.FromSeconds(45));
-                    int count;
-                    try { count = await body.ReadAsync(buffer, idle.Token).ConfigureAwait(false); }
-                    catch (IOException error) { throw new HttpRequestException("安装包传输中断。", error); }
-                    if (count == 0) throw new HttpRequestException("安装包传输提前结束。");
-                    if (count > release.Size - file.Position) throw new InvalidDataException("安装包长度超出发布信息。");
-                    await file.WriteAsync(buffer.AsMemory(0, count), cancel).ConfigureAwait(false);
-                    if (Environment.TickCount64 >= nextReport)
+                    ValidateInstallerResponse(response, offset, end, release.Size);
+                    bool full = response.StatusCode == HttpStatusCode.OK;
+                    if (!started || failures > 0)
+                        progress?.Report(new UpdateDownloadProgress(offset));
+                    started = true;
+                    using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                    idle.CancelAfter(BodyIdleTimeout);
+                    using var body = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
+                    if (!full && end + 1 < release.Size)
                     {
-                        nextReport = Environment.TickCount64 + 250;
-                        progress?.Report(new UpdateDownloadProgress(file.Position));
+                        // A single lookahead overlaps requests. Only contiguous bytes are written to disk.
+                        next = source.Prefetch(end + 1, Math.Min(end + 1 + rangeBytes, release.Size) - 1,
+                            release.Size, lookAhead.Token);
+                    }
+
+                    long limit = full ? release.Size : end + 1;
+                    long position = full ? 0 : offset;
+                    file.Position = position;
+                    while (position < limit)
+                    {
+                        int count = await ReadInstaller(body,
+                            buffer.AsMemory(0, (int)Math.Min(buffer.Length, limit - position)), idle).ConfigureAwait(false);
+                        if (full && position == 0 && offset > 0)
+                        {
+                            // Keep the cached prefix until a complete response starts delivering data.
+                            cancel.ThrowIfCancellationRequested();
+                            file.SetLength(0);
+                            nextReport = 0;
+                        }
+                        await file.WriteAsync(buffer.AsMemory(0, count), cancel).ConfigureAwait(false);
+                        position += count;
+                        if (Environment.TickCount64 >= nextReport)
+                        {
+                            nextReport = Environment.TickCount64 + 250;
+                            progress?.Report(new UpdateDownloadProgress(position));
+                        }
+                    }
+
+                    if (response.Content.Headers.ContentLength is null)
+                    {
+                        try { await EnsureInstallerEnd(body, idle).ConfigureAwait(false); }
+                        catch
+                        {
+                            // A response without a length is only complete after EOF confirms its size.
+                            file.SetLength(full ? 0 : offset);
+                            throw;
+                        }
                     }
                 }
+
+                if (next is not null)
+                {
+                    var following = await next.ConfigureAwait(false);
+                    if (following.IsEmpty)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        source.SwitchRoute();
+                        started = false;
+                        progress?.Report(new UpdateDownloadProgress(file.Length, Retrying: true));
+                    }
+                    else await file.WriteAsync(following, cancel).ConfigureAwait(false);
+                }
+
+                if (Environment.TickCount64 >= nextReport)
+                {
+                    nextReport = Environment.TickCount64 + 250;
+                    if (started) progress?.Report(new UpdateDownloadProgress(file.Position));
+                }
+                failures = 0;
             }
-            catch (Exception error) when (!cancel.IsCancellationRequested && IsInterruptedDownload(error))
+            catch (Exception error) when (!cancel.IsCancellationRequested &&
+                (error is OperationCanceledException or HttpRequestException or InvalidDataException))
             {
-                if (++failures > 5) throw new HttpRequestException("安装包传输多次中断，已保留下载进度。", error);
+                lookAhead.Cancel();
+                if (file.Length >= offset + rangeBytes) failures = 0;
+                if (++failures >= 4)
+                {
+                    if (error is InvalidDataException) throw;
+                    if (source.ApiLimited && file.Length == 0)
+                        throw new HttpRequestException("GitHub 请求受限。", error, HttpStatusCode.TooManyRequests);
+                    if (error is HttpRequestException { StatusCode: not null }) throw;
+                    throw new HttpRequestException("安装包传输多次中断，已保留下载进度。", error);
+                }
+                source.SwitchRoute();
                 progress?.Report(new UpdateDownloadProgress(file.Length, Retrying: true));
-                await Task.Delay(TimeSpan.FromSeconds(Math.Min(8, 1 << (failures - 1))), cancel).ConfigureAwait(false);
+                if (failures > 1) await Task.Delay(250 * (failures - 1), cancel).ConfigureAwait(false);
+            }
+            finally
+            {
+                lookAhead.Cancel();
+                if (next is not null) await next.ConfigureAwait(false);
             }
         }
 
+        cancel.ThrowIfCancellationRequested();
         progress?.Report(new UpdateDownloadProgress(release.Size, Verifying: true));
         file.Position = 0;
         if (!CryptographicOperations.FixedTimeEquals(await SHA256.HashDataAsync(file, cancel).ConfigureAwait(false), release.Sha256))
@@ -307,8 +444,38 @@ internal static class WindowsUpdate
         }
     }
 
-    static bool IsInterruptedDownload(Exception error) => error is OperationCanceledException ||
-        error is HttpRequestException request && (request.StatusCode is null || (int)request.StatusCode is 408 or 429 or >= 500 and <= 599);
+    static void ValidateInstallerResponse(HttpResponseMessage response, long from, long to, long size)
+    {
+        var headers = response.Content.Headers;
+        bool full = response.StatusCode == HttpStatusCode.OK;
+        if (!full && (response.StatusCode != HttpStatusCode.PartialContent ||
+            headers.ContentRange is not { Unit: "bytes" } range || range.From != from || range.To != to || range.Length != size))
+            throw new InvalidDataException("续传范围与发布信息不一致。");
+        long expectedLength = full ? size : to - from + 1;
+        if (full && headers.ContentRange is not null || headers.ContentLength is long length && length != expectedLength ||
+            headers.ContentType?.MediaType is "application/json" or "application/vnd.github+json" ||
+            headers.ContentEncoding.Any(encoding => !encoding.Equals("identity", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("安装包长度或编码与发布信息不一致。");
+    }
+
+    static async Task<int> ReadInstaller(Stream body, Memory<byte> buffer, CancellationTokenSource idle)
+    {
+        idle.CancelAfter(BodyIdleTimeout);
+        int count;
+        try { count = await body.ReadAsync(buffer, idle.Token).ConfigureAwait(false); }
+        catch (IOException error) { throw new HttpRequestException("安装包传输中断。", error); }
+        if (count == 0) throw new HttpRequestException("安装包传输提前结束。");
+        return count;
+    }
+
+    static async Task EnsureInstallerEnd(Stream body, CancellationTokenSource idle)
+    {
+        idle.CancelAfter(BodyIdleTimeout);
+        int count;
+        try { count = await body.ReadAsync(new byte[1], idle.Token).ConfigureAwait(false); }
+        catch (IOException error) { throw new HttpRequestException("安装包传输中断。", error); }
+        if (count != 0) throw new InvalidDataException("安装包长度超出发布信息。");
+    }
 
     internal static void RemoveDownload(string installer)
     {

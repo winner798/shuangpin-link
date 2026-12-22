@@ -65,9 +65,12 @@ internal sealed partial class LinkWindow : Form
     Session? session;
     CancellationTokenSource? link;
     CancellationTokenSource? updateRequest;
+    Task updateCleanup = Task.CompletedTask;
+    Task updateCancellation = Task.CompletedTask;
     Task[] workers = [];
     bool updating;
     bool exiting;
+    bool closingUpdate;
     bool busy;
     bool learningEnabled = true;
     bool fuzzyEnabled;
@@ -94,7 +97,7 @@ internal sealed partial class LinkWindow : Form
         ConfigureHistory();
         ConfigureImages();
         checkUpdate.Click += async (_, _) => await CheckForUpdates();
-        cancelUpdate.Click += (_, _) => updateRequest?.Cancel();
+        cancelUpdate.Click += (_, _) => CancelUpdate();
 
         tray.ContextMenuStrip = new ContextMenuStrip();
         tray.ContextMenuStrip.Items.Add("打开设置", null, (_, _) => Reveal());
@@ -203,7 +206,7 @@ internal sealed partial class LinkWindow : Form
     {
         base.OnShown(e);
         if (startHidden) Hide();
-        WindowsUpdate.CleanPreviousDownloads();
+        updateCleanup = Task.Run(WindowsUpdate.CleanPreviousDownloads);
         await Restart();
         RestartClipboard();
     }
@@ -216,7 +219,8 @@ internal sealed partial class LinkWindow : Form
         { e.Cancel = true; Hide(); return; }
         StopClipboard();
         link?.Cancel();
-        updateRequest?.Cancel();
+        closingUpdate = true;
+        CancelUpdate();
         ClearQr();
         CloseHistory();
         tray.Dispose();
@@ -259,24 +263,32 @@ internal sealed partial class LinkWindow : Form
 
     async Task CheckForUpdates()
     {
-        if (updateRequest is not null) return;
-        WindowsUpdate.CleanPreviousDownloads();
+        if (updateRequest is not null || closingUpdate) return;
         using var request = new CancellationTokenSource();
+        using var meter = new System.Windows.Forms.Timer { Interval = 500 };
         updateRequest = request;
         checkUpdate.Enabled = directUpdate.Enabled = false;
         bool direct = directUpdate.Checked;
-        cancelUpdate.Visible = true;
+        cancelUpdate.Enabled = cancelUpdate.Visible = true;
         string? installer = null;
         bool launched = false;
+        bool checking = true;
         bool downloading = false;
+        bool CurrentRequest() => updateRequest == request && !request.IsCancellationRequested && !closingUpdate && !IsDisposed;
+        void ShowUpdateStatus(string message)
+        {
+            if (!closingUpdate && !IsDisposed) updateStatus.Text = message;
+        }
         try
         {
             updateStatus.Text = "正在检查更新…";
-            var release = await WindowsUpdate.Check(request.Token, direct, () =>
+            IProgress<string> checkProgress = new Progress<string>(message =>
             {
-                if (!IsDisposed && !request.IsCancellationRequested)
-                    updateStatus.Text = "正在尝试 GitHub 备用更新入口…";
+                if (CurrentRequest() && checking) updateStatus.Text = message;
             });
+            var release = await Task.Run(() => WindowsUpdate.Check(request.Token, direct,
+                () => checkProgress.Report("正在尝试 GitHub 备用更新入口…")), request.Token);
+            checking = false;
             request.Token.ThrowIfCancellationRequested();
             if (release is null)
             {
@@ -286,29 +298,80 @@ internal sealed partial class LinkWindow : Form
 
             string version = release.Version.VersionName;
             updateStatus.Text = $"可更新至 {version}。";
-            if (MessageBox.Show(this, $"可更新至 {version}，安装包约 {release.Size / (1024d * 1024):0.#} MB。现在下载？",
+            await WaitForUpdateWindow(request.Token);
+            if (MessageBox.Show(this, $"可更新至 {version}，安装包约 {release.Size / (1024d * 1024):0.#} MiB。现在下载？",
                     Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            request.Token.ThrowIfCancellationRequested();
 
             downloading = true;
             updateStatus.Text = $"正在连接 GitHub，准备下载 {version}…";
+            UpdateDownloadProgress? lastProgress = null;
+            long lastChange = Stopwatch.GetTimestamp();
+            long sampleTime = lastChange;
+            long sampleBytes = 0;
+            long received = 0;
+            double speed = 0;
+
+            void RenderProgress()
+            {
+                if (!CurrentRequest() || !downloading) return;
+                bool slow = Stopwatch.GetElapsedTime(lastChange) >= TimeSpan.FromSeconds(3);
+                if (lastProgress is null)
+                {
+                    if (slow) updateStatus.Text = "正在等待 GitHub 响应，仍可取消…";
+                    return;
+                }
+
+                string amount = $"{100d * received / release.Size:0}%（{received / 1048576d:0.0} / {release.Size / 1048576d:0.0} MiB）";
+                string rate = speed >= 1048576 ? $"{speed / 1048576:0.0} MiB/s" : $"{speed / 1024:0} KiB/s";
+                updateStatus.Text = lastProgress.Verifying ? "下载完成，正在校验安装包…"
+                    : lastProgress.Retrying ? $"正在切换下载连接 · {amount}"
+                    : slow ? $"正在等待下载数据 · {amount}"
+                    : speed > 0 ? $"正在下载 {version} · {amount} · {rate}"
+                    : $"正在下载 {version} · {amount}";
+            }
+
             var progress = new Progress<UpdateDownloadProgress>(value =>
             {
-                if (updateRequest != request || request.IsCancellationRequested || IsDisposed) return;
-                string amount = $"{100d * value.Received / release.Size:0}%（{value.Received / 1048576d:0.0} / {release.Size / 1048576d:0.0} MiB）";
-                updateStatus.Text = value.Verifying ? "下载完成，正在校验安装包…"
-                    : value.Retrying ? $"下载暂时中断，正在重连。已下载 {amount}"
-                    : $"正在下载 {version} · {amount}";
+                if (!CurrentRequest() || !downloading) return;
+                long now = Stopwatch.GetTimestamp();
+                double elapsed = Stopwatch.GetElapsedTime(sampleTime, now).TotalSeconds;
+                if (lastProgress is null || value.Retrying || lastProgress.Retrying || value.Received < received)
+                {
+                    sampleTime = now;
+                    sampleBytes = value.Received;
+                    speed = 0;
+                }
+                else if (elapsed >= 0.5)
+                {
+                    speed = (value.Received - sampleBytes) / elapsed;
+                    sampleTime = now;
+                    sampleBytes = value.Received;
+                }
+                if (value.Received != received || value.Retrying != lastProgress?.Retrying) lastChange = now;
+                lastProgress = value;
+                received = value.Received;
+                RenderProgress();
             });
-            installer = await WindowsUpdate.Download(release, request.Token, progress, direct);
+            meter.Tick += (_, _) => RenderProgress();
+            meter.Start();
+            installer = await Task.Run(async () =>
+            {
+                await updateCleanup.WaitAsync(request.Token).ConfigureAwait(false);
+                return await WindowsUpdate.Download(release, request.Token, progress, direct).ConfigureAwait(false);
+            }, request.Token);
             downloading = false;
+            meter.Stop();
             request.Token.ThrowIfCancellationRequested();
             updateStatus.Text = "安装包校验通过。";
+            await WaitForUpdateWindow(request.Token);
             if (MessageBox.Show(this, $"现在安装 {version}？安装时双拼互联会暂时退出。",
                     Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
             {
                 updateStatus.Text = "已取消安装。";
                 return;
             }
+            request.Token.ThrowIfCancellationRequested();
 
             var start = new ProcessStartInfo(installer) { UseShellExecute = true };
             start.ArgumentList.Add("--wait-for");
@@ -318,11 +381,11 @@ internal sealed partial class LinkWindow : Form
         }
         catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.TooManyRequests)
         {
-            updateStatus.Text = direct ? "GitHub 请求次数已达上限，请稍后重试。" :
-                "GitHub 请求次数已达上限。可勾选下方直连后重试，或稍后再试。";
+            ShowUpdateStatus(direct ? "GitHub 请求次数已达上限，请稍后重试。" :
+                "GitHub 请求次数已达上限。可勾选下方直连后重试，或稍后再试。");
         }
         catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
-        { updateStatus.Text = "暂时没有可用的更新包。"; }
+        { ShowUpdateStatus("暂时没有可用的更新包。"); }
         catch (HttpRequestException error)
         {
             string reason = error.StatusCode is { } code ? $"GitHub 返回 HTTP {(int)code}" : error.HttpRequestError switch
@@ -332,24 +395,28 @@ internal sealed partial class LinkWindow : Form
                 HttpRequestError.ProxyTunnelError => "无法通过代理连接 GitHub",
                 _ => "GitHub 连接中断"
             };
-            updateStatus.Text = reason + (downloading ? "。重新检查可继续下载。" :
-                direct ? "。请取消直连或稍后重试。" : "。请检查代理或尝试下方直连选项。");
+            ShowUpdateStatus(reason + (downloading ? "。重新检查可继续下载。" :
+                direct ? "。请取消直连或稍后重试。" : "。请检查代理或尝试下方直连选项。"));
         }
         catch (Exception error) when (error is InvalidDataException or JsonException or CryptographicException or FormatException)
-        { updateStatus.Text = "更新信息或安装包校验失败。"; }
+        { ShowUpdateStatus("更新信息或安装包校验失败。"); }
         catch (OperationCanceledException)
-        { updateStatus.Text = request.IsCancellationRequested ? "已取消更新。" : "更新请求超时，请重试。"; }
+        { ShowUpdateStatus(request.IsCancellationRequested ? (downloading ? "已取消下载，重新检查可继续。" : "已取消更新。") : "更新请求超时，请重试。"); }
         catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception)
-        { updateStatus.Text = "无法下载或打开更新安装包，请重试。"; }
+        { ShowUpdateStatus("无法下载或打开更新安装包，请重试。"); }
         finally
         {
-            if (!launched && installer is not null) WindowsUpdate.RemoveDownload(installer);
+            checking = downloading = false;
+            meter.Stop();
+            await updateCancellation;
+            updateCancellation = Task.CompletedTask;
             updateRequest = null;
-            if (!IsDisposed)
+            if (!closingUpdate && !IsDisposed)
             {
                 checkUpdate.Enabled = directUpdate.Enabled = true;
                 cancelUpdate.Visible = false;
             }
+            if (!launched && installer is not null) await Task.Run(() => WindowsUpdate.RemoveDownload(installer));
         }
 
         if (launched)
@@ -357,6 +424,32 @@ internal sealed partial class LinkWindow : Form
             exiting = true;
             Close();
         }
+    }
+
+    void CancelUpdate()
+    {
+        if (updateRequest is not { IsCancellationRequested: false } request) return;
+        updateCancellation = request.CancelAsync();
+        if (closingUpdate || IsDisposed) return;
+        cancelUpdate.Enabled = false;
+        updateStatus.Text = "正在取消更新…";
+    }
+
+    async Task WaitForUpdateWindow(CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        while (!Visible)
+        {
+            var shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnVisibleChanged(object? sender, EventArgs e)
+            {
+                if (Visible) shown.TrySetResult();
+            }
+            VisibleChanged += OnVisibleChanged;
+            try { await shown.Task.WaitAsync(cancel); }
+            finally { VisibleChanged -= OnVisibleChanged; }
+        }
+        cancel.ThrowIfCancellationRequested();
     }
 
     async Task ClearDictionary()
