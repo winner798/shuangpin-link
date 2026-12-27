@@ -15,6 +15,7 @@ internal sealed partial class LinkWindow
     uint lastClipboardSequence;
     uint syncBaseline;
     bool readingClipboard, captureQueued;
+    bool listeningClipboard;
     long lastClipboardSentAt;
     bool clipboardPeerReady;
     bool changingClipboardPair;
@@ -25,14 +26,28 @@ internal sealed partial class LinkWindow
         base.OnHandleCreated(e);
         lastClipboardSequence = PrivateClipboard.Sequence;
         WTSRegisterSessionNotification(Handle, 0);
-        AddClipboardFormatListener(Handle);
+        RefreshClipboardListener();
     }
 
     protected override void OnHandleDestroyed(EventArgs e)
     {
         WTSUnRegisterSessionNotification(Handle);
-        RemoveClipboardFormatListener(Handle);
+        if (listeningClipboard) RemoveClipboardFormatListener(Handle);
+        listeningClipboard = false;
         base.OnHandleDestroyed(e);
+    }
+
+    void RefreshClipboardListener()
+    {
+        if (!IsHandleCreated || IsDisposed || Disposing) return;
+        bool needed = !sessionLocked && !exiting && (CanRecordHistory || clipboardLink is not null);
+        if (needed == listeningClipboard) return;
+        if (needed)
+        {
+            lastClipboardSequence = PrivateClipboard.Sequence;
+            listeningClipboard = AddClipboardFormatListener(Handle);
+        }
+        else if (RemoveClipboardFormatListener(Handle)) listeningClipboard = false;
     }
 
     protected override void WndProc(ref Message message)
@@ -74,6 +89,7 @@ internal sealed partial class LinkWindow
         var token = clipboardLink.Token;
         clipboardWorkers = Task.WhenAll(ReceiveClipboard(relay, device.Key, token), UploadClipboard(relay, token),
             MonitorImages(relay, device, token));
+        RefreshClipboardListener();
     }
 
     void StopClipboard()
@@ -89,6 +105,7 @@ internal sealed partial class LinkWindow
         clipboardPending = null;
         clipboardPeerReady = false;
         StopImageOperations();
+        RefreshClipboardListener();
         if (sessionLocked || changingClipboardPair || exiting || session is not { ImagesEnabled: true, Paused: false }) PruneImageCache(clear: true);
     }
 

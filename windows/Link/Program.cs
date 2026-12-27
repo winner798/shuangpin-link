@@ -248,7 +248,7 @@ internal sealed partial class LinkWindow : Form
         await Task.Delay(TimeSpan.FromSeconds(10), token);
         while (!token.IsCancellationRequested)
         {
-            try { await SyncDictionary(token); }
+            try { await SyncDictionary(token, automatic: true); }
             catch (Exception error) when (Retryable(error, token)) { }
             await Task.Delay(TimeSpan.FromMinutes(10), token);
         }
@@ -468,34 +468,59 @@ internal sealed partial class LinkWindow : Form
         status.Text = "本机个人词库已清空。";
     }
 
-    async Task SyncDictionary(CancellationToken token)
+    string? exportedDictionaryRevision;
+    async Task SyncDictionary(CancellationToken token, bool automatic = false)
     {
         await dictionaryGate.WaitAsync(token);
         try
         {
             if (session is not { ShareDictionary: true } device) return;
             var relay = new Relay(device.Server, device.Device.Token);
-            var bytes = await RimeFiles.Export(token);
-            if (bytes is not null)
+            // The deployer temporarily closes the Rime engine. Let automatic
+            // maintenance wait for a quiet desktop rather than disrupting typing.
+            if (automatic && !CanMaintainDictionary()) return;
+            var revision = await Task.Run(RimeFiles.DictionaryRevision, token);
+            if (!automatic || device.UploadedDictionary is null || revision != exportedDictionaryRevision)
             {
-                string hash = Relay.Encode(SHA256.HashData(bytes));
-                if (device.UploadedDictionary != hash)
+                if (automatic && !CanMaintainDictionary()) return;
+                var bytes = await RimeFiles.Export(token);
+                if (bytes is not null)
                 {
-                    string envelope = Relay.Seal(device.Key, "dictionary", bytes);
-                    long version = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    await relay.Send<object>(HttpMethod.Put, "dictionary", token, new { version, envelope });
-                    session = session! with { UploadedDictionary = hash };
-                    SaveSession();
+                    string hash = Relay.Encode(SHA256.HashData(bytes));
+                    if (device.UploadedDictionary != hash)
+                    {
+                        string envelope = Relay.Seal(device.Key, "dictionary", bytes);
+                        long version = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        await relay.Send<object>(HttpMethod.Put, "dictionary", token, new { version, envelope });
+                        token.ThrowIfCancellationRequested();
+                        session = session! with { UploadedDictionary = hash };
+                        SaveSession();
+                    }
                 }
+                exportedDictionaryRevision = revision;
             }
             var incoming = await relay.Send<Snapshot>(HttpMethod.Get, $"dictionary?after={device.DownloadedDictionary}", token);
-            if (incoming is null) return;
+            if (incoming is null || automatic && !CanMaintainDictionary()) return;
             await RimeFiles.Import(Relay.Open(device.Key, "dictionary", incoming.Envelope, DictionaryLimit), token);
             session = session! with { DownloadedDictionary = incoming.Version };
             SaveSession();
         }
         finally { dictionaryGate.Release(); }
     }
+
+    bool CanMaintainDictionary()
+    {
+        if (sessionLocked || exiting) return false;
+        var last = new LastInput { Size = (uint)Marshal.SizeOf<LastInput>() };
+        return GetLastInputInfo(ref last) && unchecked((uint)Environment.TickCount - last.Tick) >= 15000;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct LastInput { public uint Size, Tick; }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetLastInputInfo(ref LastInput last);
 
     async Task Connect(bool recover)
     {

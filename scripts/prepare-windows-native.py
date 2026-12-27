@@ -331,12 +331,82 @@ static weasel::KeyEvent prevKeyEvent;''')
     bound_pipe_io(source, ROOT / 'windows/Native')
 
 
+def streamline_input_ipc(source):
+    ipc = source / 'include/WeaselIPC.h'
+    client = source / 'WeaselIPC/WeaselClientImpl.cpp'
+    client_header = source / 'WeaselIPC/WeaselClientImpl.h'
+    tsf = source / 'WeaselTSF/WeaselTSF.cpp'
+    server = source / 'WeaselIPCServer/WeaselServerImpl.cpp'
+    for path in (ipc, client_header):
+        replace(path, '  bool Echo();', '  bool Echo();\n  bool SessionReady();')
+    replace(client, 'bool ClientImpl::Echo() {', '''bool Client::SessionReady() {
+  return m_pImpl->SessionReady();
+}
+
+bool ClientImpl::SessionReady() {
+  // Older servers cannot distinguish a stale session from a passed-through key.
+  return _Active() && (checkedKeySupported || Echo());
+}
+
+bool ClientImpl::Echo() {''')
+    replace(client_header, '  bool directPickSupported = false;',
+            '  bool directPickSupported = false;\n  bool checkedKeySupported = false;')
+    replace(client, '  directPickSupported = _SendMessage(LINK_IPC_QUERY_PICK_API, 0, 0) == 1;',
+            '''  const auto capabilities = _SendMessage(LINK_IPC_QUERY_PICK_API, 0, 0);
+  directPickSupported = capabilities >= 1;
+  checkedKeySupported = capabilities >= 2;''')
+    replace(ipc, '  LINK_IPC_EDIT_PREDICTION,', '  LINK_IPC_EDIT_PREDICTION,\n  LINK_IPC_CHECKED_KEY,')
+    replace(server, 'case LINK_IPC_QUERY_PICK_API: _result = 1; break;',
+            'case LINK_IPC_QUERY_PICK_API: _result = 2; break;')
+    replace(server, '  PIPE_MSG_HANDLE(WEASEL_IPC_ECHO, OnEcho)',
+            '  PIPE_MSG_HANDLE(LINK_IPC_CHECKED_KEY, OnKeyEvent)\n  PIPE_MSG_HANDLE(WEASEL_IPC_ECHO, OnEcho)')
+    replace(server, '  return m_pRequestHandler->ProcessKeyEvent(KeyEvent(wParam), lParam, eat);',
+            '''  if (uMsg == LINK_IPC_CHECKED_KEY && !m_pRequestHandler->FindSession(lParam))
+    return 2;
+  return m_pRequestHandler->ProcessKeyEvent(KeyEvent(wParam), lParam, eat);''')
+    replace(client, '_SendMessage(WEASEL_IPC_PROCESS_KEY_EVENT, keyEvent, session_id);',
+            '''_SendMessage(checkedKeySupported ? LINK_IPC_CHECKED_KEY : WEASEL_IPC_PROCESS_KEY_EVENT,
+                   keyEvent, session_id);
+  if (checkedKeySupported && ret == 2) {
+    session_id = 0;
+    return false;
+  }''')
+    # Keep the end-to-end deadline for current and legacy key requests.
+    replace(client, 'Msg == WEASEL_IPC_PROCESS_KEY_EVENT && firstKey_',
+            '(Msg == WEASEL_IPC_PROCESS_KEY_EVENT || Msg == LINK_IPC_CHECKED_KEY) && firstKey_')
+    replace(tsf, '''  if (m_client.Echo()) {
+    m_client.ProcessKeyEvent(0);
+    weasel::ResponseParser parser(NULL, NULL, &_status, NULL, &_cand->style());
+    bool ok = m_client.GetResponseData(std::ref(parser));
+    if (ok)
+      _UpdateLanguageBar(_status);
+  }''', '  _UpdateLanguageBar(_status);')
+    events = source / 'WeaselTSF/KeyEventSink.cpp'
+    replace(events, '''  if (fForeground)
+    m_client.FocusIn();
+  else {
+    m_client.FocusOut();
+    _AbortComposition();
+  }''', '''  // The first real key supplies the correct editor privacy state.
+  if (!fForeground && (_IsComposing() || _linkPredictionContext || _status.composing)) {
+    m_client.FocusOut();
+    _AbortComposition();
+  }''')
+
+
 def bound_pipe_io(source, native):
     cpp = source / 'WeaselIPC/PipeChannel.cpp'
     header = source / 'include/PipeChannel.h'
     shutil.copyfile(native / 'PipeDeadline.h', cpp.parent / 'PipeDeadline.h')
     replace(cpp, '#include <PipeChannel.h>', '#include <PipeChannel.h>\n#include "PipeDeadline.h"')
     replace(cpp, 'OPEN_EXISTING, 0, NULL', 'OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL')
+    replace(cpp, '''  if (!SetNamedPipeHandleState(pipe, &mode, NULL, NULL)) {
+    _ThrowLastError;
+  }''', '''  if (!SetNamedPipeHandleState(pipe, &mode, NULL, NULL)) {
+    const DWORD error = GetLastError();
+    CloseHandle(pipe);
+    throw error;
+  }''')
     replace(cpp, '::WriteFile(pipe, b, s, &lwritten, NULL)', 'LinkTransfer(pipe, true, b, static_cast<DWORD>(s), &lwritten, deadline_)')
     replace(cpp, '  ::FlushFileBuffers(pipe);', '')
     for dest, size in [('msg', 'rec_len'), ('buffer.get()', 'buff_size')]:
@@ -350,10 +420,10 @@ def bound_pipe_io(source, native):
     DWORD budget = 250;
     if (Msg == WEASEL_IPC_START_SESSION) {
       firstKey_ = true;
-      budget = 1800;
+      budget = 450;
     } else if (Msg == WEASEL_IPC_PROCESS_KEY_EVENT && firstKey_) {
       firstKey_ = false;
-      budget = 1000;
+      budget = 350;
     } else if (Msg == WEASEL_IPC_END_MAINTENANCE || Msg == WEASEL_IPC_START_MAINTENANCE) {
       budget = 3000;
     }
@@ -619,6 +689,7 @@ STDAPI WeaselTSF::Deactivate() {""")
       (_linkDismissBeforeTyping || _LinkSystemInput())) return S_OK;
   if (fForeground)
     m_client.FocusIn();""")
+    streamline_input_ipc(source)
     for old, new in (
         ('c_clsidTextService', '0xa6d4a312, 0x7df3, 0x4bd0, {0x9d, 0x84, 0xbb, 0xd2, 0x5b, 0xc6, 0x0a, 0xa1}'),
         ('c_guidProfile', '0x40cfbb46, 0x1eb1, 0x41f3, {0xa3, 0x36, 0x75, 0xcb, 0x9a, 0x13, 0x7b, 0xd2}'),
@@ -635,15 +706,20 @@ STDAPI WeaselTSF::Deactivate() {""")
     replace(tsf / 'WeaselTSF.cpp', '#include <thread>\n', '#include <atomic>\n#include <thread>\n')
     replace_pattern(tsf / 'WeaselTSF.cpp', r'(?ms)^static unsigned int retry = 0;.*?^}', r'''
 bool WeaselTSF::_EnsureServerConnected() {
-  if (m_client.Echo())
+  if (m_client.SessionReady())
     return true;
+  const ULONGLONG now = GetTickCount64();
+  if (now < _linkNextConnect)
+    return false;
+  _linkNextConnect = now + 250;
   _Reconnect();
-  if (m_client.Echo())
+  if (m_client.SessionReady()) {
+    _linkNextConnect = 0;
     return true;
+  }
   if (!CanLaunchUserProcess())
     return false;
   static std::atomic<ULONGLONG> next_launch{0};
-  const ULONGLONG now = GetTickCount64();
   auto allowed = next_launch.load();
   if (now < allowed || !next_launch.compare_exchange_strong(allowed, now + 1500))
     return false;
@@ -654,6 +730,8 @@ bool WeaselTSF::_EnsureServerConnected() {
   }
   return false;
 }'''.lstrip())
+    replace(tsf / 'WeaselTSF.h', '  bool _EnsureServerConnected();',
+            '  ULONGLONG _linkNextConnect = 0;\n  bool _EnsureServerConnected();')
     bar = tsf / 'LanguageBar.cpp'
     replace_pattern(bar, r'(?ms)^static LPCWSTR GetWeaselRegName\(\).*?(?=^CLangBarItemButton::CLangBarItemButton)', '')
     replace(bar, 'WeaselTSF Button', '双拼互联', expected=2)

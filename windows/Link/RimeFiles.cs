@@ -11,6 +11,16 @@ internal static class RimeFiles
     static string FuzzyPath => Path.Combine(UserDirectory, "link_profile.custom.yaml");
     internal static bool FuzzyEnabled => File.Exists(FuzzyPath);
 
+    internal static string DictionaryRevision()
+    {
+        var path = Path.Combine(UserDirectory, "rime_ice.userdb");
+        if (!Directory.Exists(path)) return "";
+        return string.Join("\n", new DirectoryInfo(path).EnumerateFiles()
+            .Where(file => file.Name is not ("LOCK" or "LOG" or "LOG.old"))
+            .OrderBy(file => file.Name, StringComparer.Ordinal)
+            .Select(file => $"{file.Name}:{file.Length}:{file.LastWriteTimeUtc.Ticks}"));
+    }
+
     internal static async Task SetFuzzy(bool enabled, CancellationToken token)
     {
         string path = FuzzyPath;

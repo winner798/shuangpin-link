@@ -34,6 +34,11 @@ internal sealed class ClipboardHistory(string path, TimeProvider? clock = null)
 
     internal Task<List<HistoryEntry>> List() => Enqueue(() => Edit(null));
     internal Task Prune() => Enqueue(() => { Edit(null); return true; });
+    internal Task<long?> NextExpiry() => Enqueue<long?>(() =>
+    {
+        var entries = Edit(null);
+        return entries.Count == 0 ? null : entries.Min(entry => entry.CopiedAt) + (long)Retention.TotalMilliseconds;
+    });
     internal Task Add(string text) => Enqueue(() => Edit(entries =>
     {
         if (text.Length == 0 || text.Contains('\0') || System.Text.Encoding.UTF8.GetByteCount(text) > ClipboardWire.TextLimit)

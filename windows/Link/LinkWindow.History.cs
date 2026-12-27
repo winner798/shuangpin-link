@@ -10,7 +10,8 @@ internal sealed partial class LinkWindow
 {
     readonly ClipboardHistory history = new(Path.Combine(DataDirectory, "clipboard-history.bin"));
     readonly CheckBox recordHistory = new GlassCheckBox { AutoSize = true, Text = "保存本机剪贴板历史" };
-    readonly System.Windows.Forms.Timer historyExpiry = new() { Interval = 60_000 };
+    readonly System.Windows.Forms.Timer historyExpiry = new();
+    int historySchedule;
     HistoryWindow? historyWindow;
     bool sessionLocked;
 
@@ -24,9 +25,9 @@ internal sealed partial class LinkWindow
             try { Registry.SetValue(ImePreferences, "ClipboardHistory", recordHistory.Checked ? 1 : 0); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
             { status.Text = "历史记录开关已在本次运行中生效，暂时无法保存设置。"; }
+            RefreshClipboardListener();
         };
         historyExpiry.Tick += async (_, _) => await CheckHistory();
-        historyExpiry.Start();
         _ = CheckHistory();
     }
 
@@ -39,7 +40,7 @@ internal sealed partial class LinkWindow
         try
         {
             await history.Add(text);
-            if (!IsDisposed && historyWindow is { IsDisposed: false } view) await view.RefreshEntries();
+            await CheckHistory();
         }
         catch (Exception error) when (HistoryError(error))
         { if (!IsDisposed) status.Text = "无法保存剪贴板历史。"; }
@@ -47,10 +48,16 @@ internal sealed partial class LinkWindow
 
     async Task CheckHistory()
     {
+        int schedule = ++historySchedule;
+        historyExpiry.Stop();
         try
         {
+            long? expiry = await history.NextExpiry();
+            if (exiting || IsDisposed || schedule != historySchedule) return;
             if (historyWindow is { IsDisposed: false } view) await view.RefreshEntries();
-            else await history.Prune();
+            if (expiry is null || exiting || IsDisposed || schedule != historySchedule) return;
+            historyExpiry.Interval = (int)Math.Clamp(expiry.Value - NowMillis(), 1000, TimeSpan.FromDays(1).TotalMilliseconds);
+            historyExpiry.Start();
         }
         catch (Exception error) when (HistoryError(error))
         { if (!IsDisposed) status.Text = "无法读取剪贴板历史。"; }
@@ -73,6 +80,8 @@ internal sealed partial class LinkWindow
     {
         historyExpiry.Stop();
         historyExpiry.Dispose();
+        imageExpiry.Stop();
+        imageExpiry.Dispose();
         historyWindow?.Close();
         try { history.Drain().GetAwaiter().GetResult(); }
         catch (Exception error) when (HistoryError(error)) { }

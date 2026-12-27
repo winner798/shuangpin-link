@@ -16,6 +16,7 @@ internal sealed partial class LinkWindow
     CancellationTokenSource? sendingImage;
     CancellationTokenSource? receivingImage;
     readonly SemaphoreSlim capabilityGate = new(1, 1);
+    readonly System.Windows.Forms.Timer imageExpiry = new() { Interval = 60_000 };
     uint? retrySequence;
     long localClipboardGeneration;
     long lastLocalClipboardAt;
@@ -51,7 +52,7 @@ internal sealed partial class LinkWindow
                 && session is { Paused: false, ImagesEnabled: true } && !sessionLocked)
                 await CaptureNewImage(sequence);
         };
-        historyExpiry.Tick += (_, _) => PruneImageCache();
+        imageExpiry.Tick += (_, _) => PruneImageCache();
         PruneImageCache();
     }
 
@@ -111,11 +112,17 @@ internal sealed partial class LinkWindow
     async Task MonitorImages(Relay relay, Session device, CancellationToken token)
     {
         long after = 0;
+        long checkCapabilityAt = 0;
+        bool ready = false;
         while (!token.IsCancellationRequested)
         {
             try
             {
-                bool ready = await RegisterImages(relay, device.ImagesEnabled, token);
+                if (Environment.TickCount64 >= checkCapabilityAt)
+                {
+                    ready = await RegisterImages(relay, device.ImagesEnabled, token);
+                    checkCapabilityAt = Environment.TickCount64 + (ready ? 60_000 : 5_000);
+                }
                 token.ThrowIfCancellationRequested();
                 if (!device.ImagesEnabled) return;
                 if (ready != peerAcceptsImages && sendingImage == null && receivingImage == null)
@@ -150,6 +157,8 @@ internal sealed partial class LinkWindow
             catch (Exception error) when (Retryable(error, token) || error is InvalidDataException)
             {
                 if (token.IsCancellationRequested || !device.ImagesEnabled) return;
+                ready = false;
+                checkCapabilityAt = 0;
                 peerAcceptsImages = false;
                 bool legacy = error is HttpRequestException { StatusCode: HttpStatusCode.NotFound };
                 imageStatus.Text = legacy ? "服务器需升级才能收发图片" : "图片通道暂不可用，正在重试";
@@ -324,8 +333,9 @@ internal sealed partial class LinkWindow
         }
     }
 
-    static void PruneImageCache(bool clear = false)
+    void PruneImageCache(bool clear = false)
     {
+        imageExpiry.Stop();
         try
         {
             if (!Directory.Exists(ImageCache) || File.GetAttributes(ImageCache).HasFlag(FileAttributes.ReparsePoint)) return;
@@ -333,8 +343,22 @@ internal sealed partial class LinkWindow
                 .Where(f => Guid.TryParseExact(Path.GetFileNameWithoutExtension(f.Name), "N", out _))
                 .OrderByDescending(f => f.LastWriteTimeUtc);
             int kept = 0;
+            var next = TimeSpan.FromMinutes(10);
             foreach (var file in files)
-                if (clear || ++kept > 4 || DateTime.UtcNow - file.LastWriteTimeUtc >= TimeSpan.FromMinutes(10)) DeleteCachedImage(file.FullName);
+            {
+                var remaining = TimeSpan.FromMinutes(10) - (DateTime.UtcNow - file.LastWriteTimeUtc);
+                if (clear || kept >= 4 || remaining <= TimeSpan.Zero) DeleteCachedImage(file.FullName);
+                else
+                {
+                    kept++;
+                    if (remaining < next) next = remaining;
+                }
+            }
+            if (kept > 0)
+            {
+                imageExpiry.Interval = (int)Math.Max(1000, next.TotalMilliseconds);
+                imageExpiry.Start();
+            }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
