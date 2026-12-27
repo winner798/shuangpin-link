@@ -113,6 +113,10 @@ class Store:
                     sender TEXT PRIMARY KEY REFERENCES device(id) ON DELETE CASCADE,
                     version INTEGER NOT NULL, envelope TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS shortcuts (
+                    sender TEXT PRIMARY KEY REFERENCES device(id) ON DELETE CASCADE,
+                    expiry INTEGER NOT NULL, envelope TEXT NOT NULL
+                );
             """)
         with self.database(write=True) as db:
             # Older relays gave clipboard data the same lifetime as its retry receipt.
@@ -221,7 +225,7 @@ class Store:
     def clear_pair(db):
         db.execute("DELETE FROM device WHERE role = 'peer'")
         for table in ("invite", "clipboard", "received", "clipboard_v2", "received_v2", "dictionary",
-                      "image_event", "image_capability", "image_clock", "image_receipt"):
+                      "image_event", "image_capability", "image_clock", "image_receipt", "shortcuts"):
             db.execute(f"DELETE FROM {table}")
 
     @staticmethod
@@ -234,6 +238,7 @@ class Store:
         db.execute("DELETE FROM image_event WHERE expiry <= ?", (now_ms,))
         db.execute("DELETE FROM image_receipt WHERE expiry <= ?", (now_ms,))
         db.execute("DELETE FROM invite WHERE expiry <= ?", (now,))
+        db.execute("DELETE FROM shortcuts WHERE expiry <= ?", (now_ms,))
 
     def put_clip(self, token, event_id, envelope):
         now_ms = epoch_ms()
@@ -427,6 +432,22 @@ class Store:
                                 WHERE sender != ? AND version > ?""", (sender, after)).fetchone()
             return dict(row) if row else None
 
+    def put_shortcuts(self, token, envelope):
+        with self.database(write=True) as db:
+            sender = self.identify(db, token)
+            if db.execute("SELECT 1 FROM device WHERE role != ?", (sender["role"],)).fetchone() is None:
+                raise RequestError(409, "peer_required")
+            db.execute("""INSERT INTO shortcuts VALUES (?, ?, ?)
+                          ON CONFLICT(sender) DO UPDATE SET expiry = excluded.expiry, envelope = excluded.envelope""",
+                       (sender["id"], epoch_ms() + 3600_000, envelope))
+
+    def get_shortcuts(self, token):
+        with self.database() as db:
+            sender = self.identify(db, token)["id"]
+            row = db.execute("SELECT envelope FROM shortcuts WHERE sender != ? AND expiry > ?",
+                             (sender, epoch_ms())).fetchone()
+            return dict(row) if row else None
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ImeSync/1"
@@ -606,6 +627,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 store.put_clip(token, event_id, value["envelope"])
             return 204, None
+        if route == ("PUT", "/v2/shortcuts"):
+            store.put_shortcuts(self.token(), self.payload(24576)["envelope"])
+            return 204, None
+        if route == ("GET", "/v2/shortcuts"):
+            result = store.get_shortcuts(self.token())
+            return (200, result) if result else (204, None)
         if route == ("PUT", "/v1/dictionary"):
             token = self.token()
             value = self.payload(DICTIONARY_LIMIT)
