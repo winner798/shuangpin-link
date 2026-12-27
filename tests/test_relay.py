@@ -111,6 +111,26 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(self.call('POST', '/v1/recover', recovery)[0], 401)
         self.assertEqual(self.call('GET', '/v1/dictionary', owner)[0], 401)
 
+    def test_shortcut_transfer_isolation_expiry_and_revoke(self):
+        owner, peer = self.pair()
+        path = '/v2/shortcuts'
+        packet = {'envelope': base64.b64encode(b'x' * 54).decode()}
+        self.assertEqual(self.call('PUT', path, body=packet)[0], 401)
+        self.assertEqual(self.call('PUT', path, owner, {'envelope': 'xyz'})[0], 400)
+        self.assertEqual(self.call('PUT', path, owner, packet), (204, None))
+        self.assertEqual(self.call('GET', path, owner), (204, None))
+        self.assertEqual(self.call('GET', path, peer), (200, packet))
+        self.assertEqual(self.call('GET', '/v1/dictionary', peer), (204, None))
+        with self.relay.store.database(write=True) as db:
+            db.execute('UPDATE shortcuts SET expiry = 0')
+        self.assertEqual(self.call('GET', path, peer), (204, None))
+        self.assertEqual(self.call('PUT', path, peer, packet), (204, None))
+        self.assertEqual(self.call('GET', path, owner), (200, packet))
+        self.assertEqual(self.call('POST', '/v1/reset-peer', owner), (204, None))
+        self.assertEqual(self.call('GET', path, peer)[0], 401)
+        self.assertEqual(self.call('GET', path, owner), (204, None))
+        self.assertEqual(self.call('PUT', path, owner, packet)[0], 409)
+
     def test_reset_revokes_pending_clipboard_receive(self):
         owner, old_peer = self.pair()
         waiting = threading.Event()

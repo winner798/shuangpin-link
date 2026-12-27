@@ -50,6 +50,25 @@ public class HistorySmoke extends Instrumentation {
             activity = startActivitySync(open);
             editor = activity.findViewById(android.R.id.content).findViewWithTag("sampleEditor");
             keyboard(true);
+            if ("shortcuts".equals(scenario)) {
+                final String shortcut = "ime-smoke@example.invalid";
+                composeSample("yx", shortcut);
+                touch(530, 2108, 35);
+                waitForEditor(shortcut);
+                composeSample("xian", "先");
+                changeCandidate("先", "屏蔽此候选", "");
+                composeSample("xian", null);
+                SystemClock.sleep(600);
+                AccessibilityNodeInfo blocked = find("先");
+                if (blocked != null && "先".contentEquals(blocked.getText()))
+                    throw new AssertionError("The blocked single character returned");
+                String other = find("现") != null ? "现" : "线";
+                changeCandidate(other, "撤销最近调整", "");
+                composeSample("xian", "先");
+                result.putString("status", "Encrypted shorthand, typed blocking and undo verified");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if ("double-pinyin-order".equals(scenario)) {
                 composeSample("ah", "昂");
                 verifyUnnumberedCandidates("昂");
@@ -166,12 +185,13 @@ public class HistorySmoke extends Instrumentation {
                 case 'x': touch(324, 1937, 40); break;
                 case 'i': touch(807, 1594, 40); break;
                 case 'n': touch(754, 1937, 40); break;
+                case 'y': touch(590, 1594, 40); break;
                 case '\'': sendKeyDownUpSync(KeyEvent.KEYCODE_APOSTROPHE); break;
                 default: throw new IllegalArgumentException(spelling);
             }
             SystemClock.sleep(85);
         }
-        awaitText(first);
+        if (first != null) awaitText(first);
     }
 
     private void verifyFullPinyinSingleSyllable() {
@@ -278,7 +298,7 @@ public class HistorySmoke extends Instrumentation {
         awaitPredictionOrder("你", "大家", "提醒");
         changePrediction("提醒", "置顶");
         awaitPredictionOrder("提醒", "你", "大家");
-        changePrediction("大家", "删除此联想");
+        changePrediction("大家", "屏蔽此候选");
         awaitPredictionOrder("提醒", "你");
         openThanksPredictions();
         awaitPredictionOrder("提醒", "你");
@@ -290,7 +310,7 @@ public class HistorySmoke extends Instrumentation {
         long end = SystemClock.uptimeMillis() + 5000;
         retry: do {
             SystemClock.sleep(100);
-            if (findMenuItem("删除此联想") != null || (words.length == 2 && find("大家") != null)) continue;
+            if (findMenuItem("屏蔽此候选") != null || (words.length == 2 && find("大家") != null)) continue;
             int last = -1;
             for (String word : words) {
                 AccessibilityNodeInfo item = find(word);
@@ -307,6 +327,10 @@ public class HistorySmoke extends Instrumentation {
     }
 
     private void changePrediction(String word, String action) {
+        changeCandidate(word, action, "谢谢");
+    }
+
+    private void changeCandidate(String word, String action, String committed) {
         Rect bounds = new Rect();
         awaitText(word).getBoundsInScreen(bounds);
         touch(bounds.centerX(), bounds.centerY(), 750);
@@ -314,7 +338,7 @@ public class HistorySmoke extends Instrumentation {
         do {
             AccessibilityNodeInfo item = findMenuItem(action);
             if (item != null && item.isEnabled()) {
-                waitForEditor("谢谢");
+                waitForEditor(committed);
                 tap(item);
                 return;
             }

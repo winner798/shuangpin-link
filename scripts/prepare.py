@@ -159,7 +159,8 @@ def copy_rime(destination, windows=False):
         text = re.sub(r"(?m)^    - simplifier@traditionalize[^\n]*\n", "", text)
         text = re.sub(r"(?m)^    - uniquifier",
                       "    - lua_filter@*link_initials\n    - simplifier@link_simplified\n    - lua_filter@*link_words\n    - uniquifier", text, count=1)
-        text = text.replace("    - uniquifier", "    - lua_filter@*link_han\n    - uniquifier", 1)
+        text = text.replace("    - uniquifier",
+                            "    - lua_filter@*link_han\n    - lua_filter@*link_shortcuts\n    - uniquifier", 1)
         algebra = re.search(r"(?m)^  algebra:\n(?P<rules>(?:[ \t]+[^\n]*\n|#[^\n]*\n|\n)*)", text)
         if not algebra:
             raise RuntimeError(f"Missing spelling rules in {schema_id}")
@@ -516,6 +517,15 @@ def prepare_android():
             "link_editor_ascii" -> {
                 deferredNumberAscii = false
                 editorMode.enter(value, getRimeOption("ascii_mode"))?.let { setRimeOption("ascii_mode", it) }
+            }
+            "link_new_editor" -> {
+                if (!getRimeOption("link_private")) {
+                    com.osfans.trime.link.LinkShortcuts.attach(getRimeOption("link_shortcuts_loaded")) {
+                        setRimeOption("link_reload_shortcuts", !getRimeOption("link_reload_shortcuts"))
+                        setRimeOption("link_shortcuts_loaded", true)
+                    }
+                }
+                setRimeOption(option, value)
             }
             "link_user_ascii" -> {
                 deferredNumberAscii = false

@@ -9,6 +9,7 @@ local filter = {}
 local prediction_menu = require("link_prediction")
 local public_words = require("link_public_words")
 local priority = require("link_priority")
+local shortcuts = require("link_shortcuts")
 
 local function is_han(code)
     return (code >= 0x3400 and code <= 0x9FFF) or (code >= 0xF900 and code <= 0xFAFF)
@@ -88,8 +89,25 @@ local function count_choice(key, word)
     end
 end
 
+local function soften_choice(key, word)
+    local row = read_row(key)
+    local adjusted = {}
+    for entry in row:gmatch("%S+") do
+        local candidate, count, day = entry:match("^([^:]+):(%d+)@?(%d*)$")
+        if candidate ~= word then
+            adjusted[#adjusted + 1] = entry
+        elseif tonumber(count) > 1 then
+            adjusted[#adjusted + 1] = candidate .. ":" .. (tonumber(count) - 1)
+                .. (day ~= "" and "@" .. day or "")
+        end
+    end
+    local value = table.concat(adjusted, " ")
+    if value ~= row and db:update(key, value) then cache(key, value) end
+end
+
 local function reset(env)
     env.history, env.last_time, env.pending, env.suggestions, env.menu = {}, nil, false, nil, nil
+    env.last_pick, env.retry = nil, nil
 end
 
 local function chinese_context(ctx)
@@ -154,12 +172,30 @@ end
 
 local function remember(ctx, env)
     local text = ctx:get_commit_text()
+    local segment = ctx.composition:back()
+    local selected = segment and segment:get_candidate_at(segment.selected_index)
+    if selected and selected:get_genuine().type == "link_shortcut" then reset(env) return end
+    for _, phrase in ipairs(shortcuts.get(ctx, ctx.input) or {}) do
+        if text == shortcuts.expand(phrase) then reset(env) return end
+    end
     if not chinese_context(ctx) or not chinese_word(text) then reset(env) return end
     expire(env)
     if learning(ctx, env) then
         local input = ctx.input
         if #input <= 64 and input:match("^[a-z;']+$") then
-            count_choice(env.scheme .. input, text)
+            local key = env.scheme .. input
+            local retry = env.retry
+            if retry and retry.key == key and retry.text ~= text and
+                os.time() - retry.time >= 0 and os.time() - retry.time <= 5 then
+                -- Reverse one observation so an accidental pick cannot build
+                -- momentum, while preserving a long-established preference.
+                soften_choice(key, retry.text)
+                count_choice(key, text)
+            end
+            count_choice(key, text)
+            env.last_pick = utf8.len(text) == 1 and {key = key, text = text, time = os.time()} or nil
+        else
+            env.last_pick = nil
         end
         learn_continuations(env.history, text)
         -- Recall the untyped suffix of phrases previously selected in one operation.
@@ -168,6 +204,7 @@ local function remember(ctx, env)
             count_choice("after/" .. text:sub(1, cut - 1), text:sub(cut))
         end
     end
+    env.retry = nil
     if #env.history == MAX_CONTEXT_WORDS then table.remove(env.history, 1) end
     table.insert(env.history, text)
     env.last_time, env.pending, env.suggestions, env.menu = os.time(), true, nil, nil
@@ -296,23 +333,82 @@ end
 
 -- Erase matching learned links as well as masking public/native duplicates.
 -- A deletion never touches the spelling-to-word counts or the user's dictionary.
-local function forget_prediction(history, word)
-    local function forget(key)
-        local row = read_row(key)
-        local keep = {}
-        for entry in row:gmatch("%S+") do
-            if entry:match("^([^:]+)") ~= word then keep[#keep + 1] = entry end
-        end
-        local value = table.concat(keep, " ")
-        if value ~= row and db:update(key, value) then cache(key, value) end
+local function forget_choice(key, word)
+    local row = read_row(key)
+    local keep = {}
+    for entry in row:gmatch("%S+") do
+        if entry:match("^([^:]+)") ~= word then keep[#keep + 1] = entry end
     end
+    local value = table.concat(keep, " ")
+    if value ~= row and db:update(key, value) then cache(key, value) end
+end
+
+local function forget_prediction(history, word)
     -- Inferred suffix rows can cover other anchors. Mask their output only for
     -- this anchor, through the existing priority row.
     for _, context in ipairs(history_keys(history)) do
-        forget("after/" .. context)
-        forget("sequence/" .. context)
+        forget_choice("after/" .. context, word)
+        forget_choice("sequence/" .. context, word)
     end
-    if #history >= 2 then forget("pair/" .. history[#history - 1] .. "/" .. history[#history]) end
+    if #history >= 2 then
+        forget_choice("pair/" .. history[#history - 1] .. "/" .. history[#history], word)
+    end
+end
+
+-- These overrides belong to the complete spelling in this scheme. Deleting
+-- a homophone never removes it from unrelated spellings or the base dictionary.
+local function spelling_key(ctx, env)
+    local input = ctx.input
+    if db and chinese_context(ctx) and not ctx:get_option("incognito_mode") and
+        #input <= 64 and ctx.caret_pos == #input and input:match("^[a-z;']+$") then
+        return env.scheme .. input
+    end
+end
+
+function shortcuts.typed_ranks(ctx, schema)
+    if not db or read_row("typed-edits-v1") ~= "1" then return {} end
+    local key = spelling_key(ctx, {scheme = schema .. "/"})
+    return key and priority.parse(read_row("typed-priority/" .. key)) or {}
+end
+
+local function edit_typed(ctx, env, action, index)
+    local key = spelling_key(ctx, env)
+    local segment = ctx.composition:back()
+    if not key or not segment or segment.start ~= 0 or segment._end ~= #ctx.input then return false end
+    local row_key = "typed-priority/" .. key
+    local previous = read_row(row_key)
+    if action == "undo" then
+        local previous_edit = env.last_edit
+        if not previous_edit or previous_edit.key ~= row_key or previous_edit.after ~= previous then return false end
+        if not db:update(row_key, previous_edit.before) then return false end
+        cache(row_key, previous_edit.before)
+        env.last_edit = nil
+    else
+        local words = {}
+        for i = 0, math.min(index + env.engine.schema.page_size, 255) do
+            local candidate = segment:get_candidate_at(i)
+            if not candidate then break end
+            if chinese_word(candidate.text) and candidate:get_genuine().type ~= "link_shortcut" then
+                words[i + 1] = candidate.text
+            else
+                -- Preserve menu indices without permitting edits to shortcut text.
+                words[i + 1] = ""
+            end
+        end
+        if not words[index + 1] or words[index + 1] == "" then return false end
+        local _, row = priority.edit(words, priority.parse(previous), action, index + 1)
+        if not row then return false end
+        if read_row("typed-edits-v1") ~= "1" then
+            if not db:update("typed-edits-v1", "1") then return false end
+            cache("typed-edits-v1", "1")
+        end
+        if not db:update(row_key, row) then return false end
+        cache(row_key, row)
+        env.last_edit = {key = row_key, before = previous, after = row}
+        if action == "delete" then forget_choice(key, words[index + 1]) end
+    end
+    ctx:refresh_non_confirmed_composition()
+    return true
 end
 
 local function open_menu(ctx)
@@ -375,6 +471,11 @@ function filter.init(env)
             db = require("link_vault").open(context,os.getenv("SHUANGPIN_HABITS_KEY"))
         elseif name:sub(1, 13) == "link_predict_" then
             edit_prediction(context, env, name)
+        elseif name:sub(1, 11) == "link_typed_" then
+            local action, index = name:match("^link_typed_([a-z]+)_(%d+)$")
+            index = tonumber(index)
+            local edited = index and index <= 255 and edit_typed(context, env, action, index)
+            context:set_property("link_edit_result", edited and "1" or "")
         elseif name == "link_dismiss_prediction" then
             if not prediction_menu.dismiss(context) and context.input == "" then reset(env) end
         elseif name == "link_new_editor" or name == "link_private" or name == "incognito_mode" or name == "ascii_mode" then
@@ -384,6 +485,12 @@ function filter.init(env)
     env.property = ctx.property_update_notifier:connect(function(_, name)
         if name == "link_vault_key" and not db then
             db = require("link_vault").open(ctx,ctx:get_property(name))
+        elseif name == "link_backspace" then
+            local pick = env.last_pick
+            reset(env)
+            if pick and os.time() - pick.time >= 0 and os.time() - pick.time <= 2 then
+                env.retry = pick
+            end
         elseif name == "link_break" then reset(env) end
     end)
     env.update = ctx.update_notifier:connect(function(context)
@@ -409,6 +516,14 @@ function filter.fini(env)
         db:close()
         db, rows, ring, cursor = nil, {}, {}, 1
     end
+end
+
+local function candidate_score(count, context)
+    count = count or 0
+    -- Diminishing returns leave room for strong contextual evidence even for
+    -- spellings with a long selection history.
+    return math.min(count, 8) + math.floor(math.sqrt(math.max(0, count - 8)))
+        + 2 * math.min(4, context or 0)
 end
 
 function filter.func(translation, env)
@@ -487,7 +602,7 @@ function filter.func(translation, env)
             local score = 0
             if cand._end == #input then
                 -- A contextual match breaks homophone ties; well-established spelling habits still count.
-                score = (counts[cand.text] or 0) + 2 * math.min(4, contextual[cand.text] or 0)
+                score = candidate_score(counts[cand.text], contextual[cand.text])
             end
             ranked[i] = {candidate = cand, index = i, count = score}
             if i < 24 then cand = iter(stream) end
@@ -508,7 +623,7 @@ function filter.func(translation, env)
             for _, word in ipairs(extras) do
                 ranked[#ranked + 1] = {
                     candidate = Candidate("link_han", 0, #input, word, ""),
-                    index = #ranked + 1, count = counts[word] + 2 * math.min(4, contextual[word] or 0),
+                    index = #ranked + 1, count = candidate_score(counts[word], contextual[word]),
                 }
             end
         end

@@ -1,6 +1,10 @@
 local domains = require("link_domains")
+local shortcuts = require("link_shortcuts")
 
-return function(input, segment)
+return function(input, segment, env)
+    if segment.start == 0 and shortcuts.get(env.engine.context, input) then
+        yield(Candidate("link_shortcut_anchor", 0, #input, "", ""))
+    end
     if segment:has_tag("link_personal") then
         -- Gives the final filter a stream when the bundled predictor has no entry.
         yield(Candidate("link_anchor", 0, 0, "", ""))
