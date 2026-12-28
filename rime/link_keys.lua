@@ -13,6 +13,31 @@ return function(key, env)
     if key:release() then return noop end
     local ctx = env.engine.context
     local code = key.keycode
+    if key:ctrl() and key:shift() and not key:alt() and not key:super() and
+        code >= 48 and code <= 57 and ctx:get_option("link_vault_ready") and
+        not ctx:get_option("link_private") and not ctx:get_option("incognito_mode") and
+        not ctx:get_option("ascii_mode") then
+        local segment = ctx.composition:back()
+        local slot = code - 49
+        local size = env.engine.schema.page_size
+        if code == 48 and ctx.input:match("^[a-z;']+$") then
+            local name = "link_typed_undo_0"
+            ctx:set_option(name, not ctx:get_option(name))
+            return ctx:get_property("link_edit_result") == "1" and accepted or rejected
+        end
+        if segment and slot >= 0 and slot < size and
+            (ctx.input == "" or ctx.input:match("^[a-z;']+$")) then
+            local index = segment.selected_index - segment.selected_index % size + slot
+            local candidate = segment:get_candidate_at(index)
+            if candidate and candidate:get_genuine().type ~= "link_shortcut" then
+                local prefix = ctx.input == "" and "link_predict_" or "link_typed_"
+                local name = prefix .. "delete_" .. index
+                ctx:set_option(name, not ctx:get_option(name))
+                return (prefix == "link_predict_" or ctx:get_property("link_edit_result") == "1")
+                    and accepted or rejected
+            end
+        end
+    end
     if prediction.process_key(ctx, key, env.engine.schema) then return accepted end
     if ctx:get_option("link_private") then return noop end
     local digit = prediction.digit(key)
@@ -112,7 +137,8 @@ return function(key, env)
        code == 0xff0d or code == 0xff1b or code == 0xff09 or
        (ctx.input == "" and ((code >= 32 and code < 127 and (code < 97 or code > 122)) or
          code == 0xff08 or code == 0xffff or (code >= 0xff50 and code <= 0xff57))) then
-        ctx:set_property("link_break", "1")
+        ctx:set_property(ctx.input == "" and code == 0xff08 and not shortcut and
+            not key:shift() and "link_backspace" or "link_break", "1")
     end
     return noop
 end

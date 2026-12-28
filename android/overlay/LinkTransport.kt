@@ -87,6 +87,13 @@ internal class LinkHttp(server: String, private val token: String) {
         apiVersion: Int = 1,
     ): JSONObject? = exchange(method, route, responseLimit, apiVersion, body?.let { { it.toString().toByteArray() } })
 
+    suspend fun putShortcuts(envelope: String) {
+        require(envelope.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it in "+/=" })
+        exchange("PUT", "shortcuts", 256, 2) {
+            "{\"envelope\":\"$envelope\"}".toByteArray(Charsets.US_ASCII)
+        }
+    }
+
     suspend fun putClipboard(packet: ClipboardCodec.Packet, responseLimit: Int) {
         exchange("PUT", "clip", responseLimit, 2) {
             // The packet is generated locally. Keep base64 unescaped so a

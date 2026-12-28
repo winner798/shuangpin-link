@@ -36,6 +36,7 @@ cat > "$work/AndroidManifest.xml" <<'XML'
     </application>
     <instrumentation android:name=".HistorySmoke" android:targetPackage="io.github.winner798.keyboardpreview" />
     <instrumentation android:name=".PairedImageSmoke" android:targetPackage="io.github.winner798.shuangpinlink" />
+    <instrumentation android:name=".ShortcutSetup" android:targetPackage="io.github.winner798.shuangpinlink" />
 </manifest>
 XML
 cat > "$work/PreviewActivity.java" <<'JAVA'
@@ -168,6 +169,10 @@ grep -F 'text="你好"' "$output/android-editor-full-pinyin.xml" >/dev/null
 # a post-commit prediction. Keep the existing Chinese scheme selected for both keys.
 adb shell am instrument -w -e scenario arrows "$preview/.HistorySmoke" | tee "$output/android-arrow-navigation.txt"
 grep -F 'Passive predictions yielded to editor actions and explicit selection worked' "$output/android-arrow-navigation.txt" >/dev/null
+adb shell am instrument -w "$preview/.ShortcutSetup" | tee "$output/android-shortcut-setup.txt"
+grep -F 'Keystore-encrypted shortcut fixture ready' "$output/android-shortcut-setup.txt" >/dev/null
+adb shell am instrument -w -e scenario shortcuts "$preview/.HistorySmoke" | tee "$output/android-shortcuts.txt"
+grep -F 'Encrypted shorthand, typed blocking and undo verified' "$output/android-shortcuts.txt" >/dev/null
 
 # Enable the actual opt-in switch before exercising the on-screen English keys.
 adb shell am force-stop "$preview"
