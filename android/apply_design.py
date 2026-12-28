@@ -38,17 +38,27 @@ def prediction_actions(java):
     before = "    override suspend fun deleteCandidate("
     apply_edit(engine, before, """    private var linkCandidateRevision = 0L
 
-    private fun canEditLinkPrediction() = hasLinkPrediction && getRimeRawInput().isEmpty() &&
-        getRimeOption("link_vault_ready") && !getRimeOption("link_private")
+    private fun canEditLinkPrediction(): Boolean {
+        val raw = getRimeRawInput()
+        return (if (raw.isEmpty()) hasLinkPrediction else editableSpelling.matches(raw)) &&
+            getRimeOption("link_vault_ready") && !getRimeOption("link_private") &&
+            !getRimeOption("incognito_mode") && !getRimeOption("ascii_mode")
+    }
+
+    private val editableSpelling = Regex("[a-z;']{1,64}")
 
     override suspend fun linkPrediction(idx: Int, text: String, global: Boolean): LinkPrediction? = withRimeContext {
-        if (!canEditLinkPrediction() || idx !in 0 until LinkPrediction.LIMIT) return@withRimeContext null
+        if (!canEditLinkPrediction() || idx !in 0 until LinkPrediction.LIMIT ||
+            text.isEmpty() || !text.codePoints().allMatch { Character.UnicodeScript.of(it) == Character.UnicodeScript.HAN })
+            return@withRimeContext null
         // The expanded grid and compact bar provide absolute indices. Hardware-keyboard
         // popups give page-local indices, so locate their unique text in the full menu.
         val items = if (global) getRimeCandidates(idx, 2) else getRimeCandidates(0, LinkPrediction.LIMIT)
         val slot = if (global) 0 else items.indexOfFirst { it.text == text }
-        if (items.getOrNull(slot)?.text != text) return@withRimeContext null
-        LinkPrediction(linkCandidateRevision, if (global) idx else slot, text, slot < items.lastIndex)
+        val item = items.getOrNull(slot) ?: return@withRimeContext null
+        if (item.text != text || item.comment == "短语") return@withRimeContext null
+        LinkPrediction(linkCandidateRevision, if (global) idx else slot, text, slot < items.lastIndex,
+            getRimeRawInput().isNotEmpty())
     }
 
     override suspend fun updateLinkPrediction(target: LinkPrediction, action: LinkPrediction.Action): Unit = withRimeContext {
@@ -76,19 +86,13 @@ def prediction_actions(java):
     apply_edit(view, """        service.lifecycleScope.launch {
             InputFeedbackManager.keyPressVibrate(view, longPress = true)""", """        candidateActionJob = service.lifecycleScope.launch {
             InputFeedbackManager.keyPressVibrate(view, longPress = true)
-            val passive = rime.run { hasLinkPrediction }
-            val target = if (passive) rime.runOnReady { linkPrediction(idx, text, global) } else null
+            val target = rime.runOnReady { linkPrediction(idx, text, global) }
             if (!view.isAttachedToWindow || !view.isShown) return@launch""")
     apply_edit(view, """                    menu.add(R.string.forget_this_word).setOnMenuItemClickListener {
                         rime.runIfReady { deleteCandidate(idx, global) }
                         true
-                    }""", """                    if (!passive) {
-                        menu.add(R.string.forget_this_word).setOnMenuItemClickListener {
-                            rime.runIfReady { deleteCandidate(idx, global) }
-                            true
-                        }
-                    } else if (target == null) {
-                        menu.add("当前无法管理联想词").isEnabled = false
+                    }""", """                    if (target == null) {
+                        menu.add("当前无法管理此候选").isEnabled = false
                     } else {
                         for (action in LinkPrediction.Action.entries) {
                             menu.add(action.title).apply {

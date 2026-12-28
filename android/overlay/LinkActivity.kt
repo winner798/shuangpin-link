@@ -25,6 +25,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.SwitchCompat
@@ -199,8 +200,9 @@ class LinkActivity : ComponentActivity() {
         }
 
         section(pane, "个人词库") {
+            addAction(this, "自定义短语") { editShortcuts() }
             learning = addSwitch(this, "学习选词习惯", "learning", true)
-            addStatus(this, "常选词和连续输入的搭配会影响排序。搭配记忆只保存在这台手机上。")
+            addStatus(this, "长按候选可置顶、调整顺序或屏蔽。连续输入记忆在本机加密保存。")
             share = addSwitch(this, "跨设备共享词库", "share", true)
             syncAction = addAction(this, "立即同步词库") {
                 settings.prefs.edit().putLong("syncNow", System.currentTimeMillis()).apply()
@@ -461,6 +463,101 @@ class LinkActivity : ComponentActivity() {
             updateStatus.text = "更新文件无法打开，请重新下载。"
         } catch (_: SecurityException) {
             updateStatus.text = "系统限制了安装，请检查应用安装权限。"
+        }
+    }
+
+    private fun editShortcuts() {
+        lifecycleScope.launch {
+            val original = try {
+                withContext(Dispatchers.IO) { LinkShortcuts.text() }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                Toast.makeText(this@LinkActivity, "暂时无法读取已保存的短语。", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val editor = android.widget.EditText(this@LinkActivity).apply {
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                    android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                hint = "yx example@example.com"
+                minLines = 4
+                maxLines = 10
+                setText(original)
+            }
+            val dialog = AlertDialog.Builder(this@LinkActivity)
+                .setTitle("自定义短语")
+                .setMessage("每行填写缩写、空格、短语，按行序显示。支持 {换行}、{日期}、{时间}。")
+                .setView(editor).setNegativeButton("取消", null).setPositiveButton("保存", null)
+                .setNeutralButton("互传", null).show()
+            val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val transfer = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            var transferJob: kotlinx.coroutines.Job? = null
+            dialog.setOnDismissListener { transferJob?.cancel() }
+            transfer.setOnClickListener {
+                val device = settings.device()
+                if (device == null) {
+                    dialog.setMessage("请先配对电脑。")
+                    return@setOnClickListener
+                }
+                val options = arrayOf("发送到电脑", "从电脑接收")
+                AlertDialog.Builder(this@LinkActivity).setTitle("加密传输短语")
+                    .setItems(options) { _, choice ->
+                        val current = editor.text.toString()
+                        editor.isEnabled = false
+                        transfer.isEnabled = false
+                        save.isEnabled = false
+                        dialog.setMessage(if (choice == 0) "正在加密发送…" else "正在接收…")
+                        transferJob = lifecycleScope.launch {
+                            try {
+                                if (choice == 0) {
+                                    withContext(Dispatchers.IO) { LinkShortcuts.send(device, current) }
+                                    dialog.setMessage("已发送。请在电脑上接收，传输记录保留 1 小时。")
+                                } else {
+                                    val remote = withContext(Dispatchers.IO) { LinkShortcuts.receive(device) }
+                                    if (remote == null) {
+                                        dialog.setMessage("没有待接收的短语。")
+                                    } else {
+                                        editor.setText((current.lineSequence() + remote.lineSequence())
+                                            .filterNot(String::isBlank).distinct().joinToString("\n"))
+                                        dialog.setMessage("已合并到编辑框。确认顺序和内容后保存。")
+                                    }
+                                }
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (error: LinkHttpError) {
+                                dialog.setMessage(if (error.code == 404) "互联服务暂未支持短语互传。" else "短语互传失败，请重试。")
+                            } catch (_: Exception) {
+                                dialog.setMessage("短语互传失败，请检查内容或网络后重试。")
+                            } finally {
+                                editor.isEnabled = true
+                                transfer.isEnabled = true
+                                save.isEnabled = true
+                            }
+                        }
+                    }.show()
+            }
+            save.setOnClickListener {
+                save.isEnabled = false
+                transfer.isEnabled = false
+                val updated = editor.text.toString()
+                lifecycleScope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { LinkShortcuts.save(updated) }
+                        dialog.dismiss()
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (error: IllegalArgumentException) {
+                        editor.error = error.message ?: "短语格式有误。"
+                    } catch (_: Exception) {
+                        editor.error = "保存失败，请重试。"
+                    } finally {
+                        save.isEnabled = true
+                        transfer.isEnabled = true
+                    }
+                }
+            }
         }
     }
 

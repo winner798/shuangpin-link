@@ -144,6 +144,40 @@ def run_suite(user):
             api("SetOption", None, Z, S, I)(session, name.encode(), enabled)
         def reset():
             api("ClearComposition", None, Z)(session)
+        if not args.stress and not args.memory_phase:
+            set_property = api("SetProperty", None, Z, S, S)
+            phrase = "example@example.com"
+            for schema in (b"double_pinyin_mspy", b"rime_ice"):
+                assert api("SelectSchema", I, Z, S)(session, schema)
+                option("ascii_mode", False)
+                payload = "yx\t" + phrase.encode().hex() + "\n"
+                payload += "yx\t" + "第一行{换行}第二行".encode().hex() + "\n"
+                set_property(session, b"link_shortcuts", payload.encode())
+                set_property(session, b"link_shortcuts", b"")
+                assert type_code("yx")[:2] == [phrase, "第一行\n第二行"]
+                assert key(ord("1")) and commit() == phrase
+                reset()
+                assert phrase not in type_code("yxa")
+                reset()
+                option("incognito_mode", True)
+                assert phrase not in type_code("yx")
+                reset()
+                option("incognito_mode", False)
+                set_property(session, b"link_shortcuts", b"\n")
+                words = type_code("ni")
+                first = words[0]
+                assert key(ord("1"), 5)
+                assert first not in menu()
+                reset()
+                assert first not in type_code("ni")
+                assert key(ord("0"), 5)
+                assert first in menu()
+                words = menu()
+                pinned = api("GetOption", I, Z, S)(session, b"link_typed_pin_1")
+                option("link_typed_pin_1", not pinned)
+                assert menu()[0] == words[1]
+                assert key(ord("0"), 5) and menu()[0] == words[0]
+                reset()
         if args.stress:
             import time
             try:
