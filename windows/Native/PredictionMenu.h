@@ -3,12 +3,14 @@
 
 bool WeaselTSF::_CanEditPrediction(WORD revision) {
   const HWND editor = GetFocus();
-  return revision && revision == _linkPredictionRevision && _linkPredictionContext &&
-         _linkFocusedContext.p == _linkPredictionContext.p && !_linkMasked && !_linkPrivateEditor &&
-         _linkPredictionContext.p == _pEditSessionContext.p && _status.composing &&
-         !_IsComposing() && !_linkDismissBeforeTyping && !_linkMenuOpen &&
+  const bool typed = !_linkPredictionContext && _IsComposing();
+  const HWND panel = typed ? _linkEditPanel : _linkPredictionPanel;
+  return revision && revision == _linkPredictionRevision && _pEditSessionContext &&
+         _linkFocusedContext.p == _pEditSessionContext.p && !_linkMasked && !_linkPrivateEditor &&
+         (typed || _linkPredictionContext.p == _pEditSessionContext.p) &&
+         _status.composing && !_linkDismissBeforeTyping && !_linkMenuOpen &&
          editor && editor == _linkFocusedWindow && GetAncestor(editor, GA_ROOT) == GetForegroundWindow() &&
-         _linkPredictionPanel && IsWindowVisible(_linkPredictionPanel) && !_LinkSystemInput();
+         panel && IsWindowVisible(panel) && !_LinkSystemInput();
 }
 
 void WeaselTSF::_OpenPredictionMenu(size_t index, POINT position) {
@@ -17,10 +19,16 @@ void WeaselTSF::_OpenPredictionMenu(size_t index, POINT position) {
   if (!_CanEditPrediction(revision) || index > 255 ||
       FAILED(_cand->GetString(static_cast<UINT>(index), &expected)) || !expected.m_str)
     return;
-  com_ptr<ITfContext> original = _linkPredictionContext;
+  const bool typed = !_linkPredictionContext;
+  const HWND panel = typed ? _linkEditPanel : _linkPredictionPanel;
+  com_ptr<ITfContext> original = _pEditSessionContext;
   HMENU menu = CreatePopupMenu();
   if (!menu) return;
   const auto& page = _cand->CurrentPage();
+  if (typed && index < page.comments.size() && page.comments[index].str == L"短语") {
+    DestroyMenu(menu);
+    return;
+  }
   const bool first = page.currentPage == 0 && index == 0;
   const bool last = page.is_last_page && index + 1 == page.candies.size();
   AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, expected.m_str);
@@ -29,17 +37,18 @@ void WeaselTSF::_OpenPredictionMenu(size_t index, POINT position) {
   AppendMenuW(menu, first ? MF_GRAYED : MF_STRING, LinkPromotePrediction, L"上移一位");
   AppendMenuW(menu, last ? MF_GRAYED : MF_STRING, LinkDemotePrediction, L"下移一位");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, LinkDeletePrediction, L"删除此联想");
+  AppendMenuW(menu, MF_STRING, LinkDeletePrediction, typed ? L"屏蔽此候选" : L"删除此联想");
+  if (typed) AppendMenuW(menu, MF_STRING, LinkUndoPrediction, L"撤销最近调整");
 
   // Keep the editor focused. The menu owns no WM_COMMAND IDs in the host.
   _linkMenuOpen = true;
   const UINT action = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                                       position.x, position.y, _linkPredictionPanel, nullptr);
+                                       position.x, position.y, panel, nullptr);
   _linkMenuOpen = false;
   DestroyMenu(menu);
   // TrackPopupMenuEx pumps messages. The editor, the menu page or even the
   // entire service can have been deactivated while the popup was visible.
-  if (_linkPredictionContext.p != original.p || !_CanEditPrediction(revision)) return;
+  if (_pEditSessionContext.p != original.p || !_CanEditPrediction(revision)) return;
   GetCursorPos(&_linkPredictionCursor);
   _linkPointerDeadline = 0;
   if (!action) return;

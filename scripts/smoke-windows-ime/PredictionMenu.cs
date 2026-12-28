@@ -56,9 +56,10 @@ internal static partial class Program
                 }
                 string title = Title(0);
                 if (title.Length == 0 || Title(2) != "置顶" || Title(3) != "上移一位" ||
-                    Title(4) != "下移一位" || Title(6) != "删除此联想")
+                    Title(4) != "下移一位" ||
+                    Title(6) != (command is "屏蔽此候选" or "撤销最近调整" ? "屏蔽此候选" : "删除此联想"))
                     throw new InvalidOperationException("Unexpected prediction menu contents.");
-                uint item = command == "下移一位" ? 4u : 6u;
+                uint item = command switch { "下移一位" => 4u, "撤销最近调整" => 7u, _ => 6u };
                 if (Title(item) != command || !GetMenuItemRect(0, info.Menu, item, out var rect))
                     throw new InvalidOperationException($"Missing prediction action {command}.");
                 var target = new Point((rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2);
