@@ -59,12 +59,19 @@ def run(work):
                 if time.monotonic() >= end:
                     raise AssertionError("Android pairing setup was not reached: " + report())
                 time.sleep(.5)
-            subprocess.run(["adb", "shell", "am start -S -W -n io.github.winner798.keyboardpreview/.PreviewActivity"], check=True)
-            subprocess.run(["adb", "shell", "input tap 200 300"], check=True)
+            ime = "io.github.winner798.shuangpinlink/com.osfans.trime.ime.core.TrimeInputMethodService"
+            subprocess.run(["adb", "shell", "ime", "set", ime], check=True)
+            subprocess.run(["adb", "shell", "am start -W --activity-clear-top -n io.github.winner798.keyboardpreview/.PreviewActivity"], check=True)
             end = time.monotonic() + 30
+            next_focus = 0
             while time.monotonic() < end:
                 if store.set_image_capability(owner, True)["peerEnabled"]:
                     break
+                if time.monotonic() >= next_focus:
+                    # After instrumentation restarts the IME process, the first
+                    # show request can precede the editor being served.
+                    subprocess.run(["adb", "shell", "input tap 200 170"], check=True)
+                    next_focus = time.monotonic() + 3
                 time.sleep(.5)
             else:
                 raise AssertionError("Android did not open its paired clipboard session: " + report())

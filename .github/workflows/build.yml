@@ -8,6 +8,10 @@ on:
       android_build_run:
         description: Smoke-test the Android APK from this existing build run
         type: string
+      android_interop_only:
+        description: Run only the Android paired clipboard acceptance test
+        type: boolean
+        default: false
         required: false
       windows_only:
         description: Build and test the Windows installer only
@@ -123,7 +127,12 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.android_build_run || github.run_id }}
       - name: Check the installed keyboard
-        run: bash scripts/smoke-android-ui.sh "$(find .build/android-ui -name '*x86_64*.apk' -print -quit)" dist/android-ui
+        env:
+          INTEROP_ONLY: ${{ inputs.android_interop_only }}
+        run: |
+          args=()
+          if [[ "$INTEROP_ONLY" == true ]]; then args+=(--interop-only); fi
+          bash scripts/smoke-android-ui.sh "$(find .build/android-ui -name '*x86_64*.apk' -print -quit)" dist/android-ui "${args[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
