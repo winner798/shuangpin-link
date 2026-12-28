@@ -8,6 +8,34 @@
 #pragma comment(lib, "advapi32.lib")
 
 namespace habit_vault {
+template<class Api, class Session>
+void attach_shortcuts(Api* api, Session session) {
+  DWORD size = 0;
+  const auto path = L"Software\\ShuangpinLink\\IME";
+  const auto name = L"CustomPhrasesV1";
+  char purposeText[] = "ShuangpinLink.Shortcuts.v1";
+  DATA_BLOB purpose{sizeof(purposeText) - 1, reinterpret_cast<BYTE*>(purposeText)};
+  if (RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_BINARY, nullptr, nullptr, &size) != ERROR_SUCCESS ||
+      !size || size > 32768) {
+    api->set_property(session, "link_shortcuts", "\n");
+    return;
+  }
+  std::string encrypted(size, '\0');
+  if (RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_BINARY, nullptr, encrypted.data(), &size) != ERROR_SUCCESS)
+    return;
+  DATA_BLOB input{size, reinterpret_cast<BYTE*>(encrypted.data())}, result{};
+  if (!CryptUnprotectData(&input, nullptr, &purpose, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &result))
+    return;
+  if (result.cbData <= 24576) {
+    std::string payload(reinterpret_cast<char*>(result.pbData), result.cbData);
+    api->set_property(session, "link_shortcuts", payload.c_str());
+    api->set_property(session, "link_shortcuts", "");
+    SecureZeroMemory(payload.data(), payload.size());
+  }
+  SecureZeroMemory(result.pbData, result.cbData);
+  LocalFree(result.pbData);
+}
+
 struct Secret {
   BYTE bytes[32]{};
   ~Secret() { SecureZeroMemory(bytes, sizeof(bytes)); }

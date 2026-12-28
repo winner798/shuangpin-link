@@ -8,8 +8,8 @@ local function current_segment(ctx)
     end
 end
 
-local function clear(ctx)
-    ctx:set_property("link_break", "1")
+local function clear(ctx, backspace)
+    if not backspace then ctx:set_property("link_break", "1") end
     -- A "thru" record prevents the predictor from recreating the old menu when
     -- a host subsequently refreshes composition or the editor selection.
     ctx.commit_history:push("thru", "")
@@ -54,7 +54,7 @@ function prediction.process_key(ctx, key, schema)
         -- breaking word-to-word learning or firing an empty-composition update.
         ctx.composition:pop_back()
     else
-        clear(ctx)
+        clear(ctx, plain and code == 0xff08)
     end
     return false
 end

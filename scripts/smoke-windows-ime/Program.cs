@@ -42,6 +42,11 @@ internal static partial class Program
         if (args.Length != 2)
             throw new ArgumentException("Usage: Editor <screenshot-directory> <installed-TSF-DLL>");
         UpdateDownloadFixture.Run().GetAwaiter().GetResult();
+        const string shortcutText = "ime-smoke@example.invalid";
+        byte[] shortcut = Encoding.ASCII.GetBytes("yx\t" + Convert.ToHexString(Encoding.UTF8.GetBytes(shortcutText)).ToLowerInvariant() + "\n");
+        Registry.SetValue(@"HKEY_CURRENT_USER\Software\ShuangpinLink\IME", "CustomPhrasesV1",
+            System.Security.Cryptography.ProtectedData.Protect(shortcut, Encoding.UTF8.GetBytes("ShuangpinLink.Shortcuts.v1"),
+                System.Security.Cryptography.DataProtectionScope.CurrentUser), RegistryValueKind.Binary);
 
         // Enable the installed service's mode-only trace in this test process.
         Environment.SetEnvironmentVariable("SHUANGPIN_LINK_INPUT_TEST_TRACE", "1");
@@ -90,7 +95,7 @@ internal static partial class Program
                     await WaitFor(() => LoadedModule(args[1]), "The registered 双拼互联 DLL was not loaded by the editor.");
                     Console.WriteLine($"Windows activated 双拼互联 ({ProductClass}, {ProductProfile}) and loaded {args[1]}.");
 
-                    await AssertCommit(window, editor, args[0], "nihk", "microsoft-double-pinyin", Keys.Left);
+                    await AssertCommit(window, editor, args[0], "nihk", "microsoft-double-pinyin", Keys.Left, shortcutText);
 
                     await SendChord(window, editor, Keys.ControlKey, Keys.Oemtilde);
                     await Task.Delay(600);
@@ -256,7 +261,8 @@ internal static partial class Program
         }
     }
 
-    private static async Task AssertCommit(Form window, RichTextBox editor, string output, string keys, string name, Keys arrow)
+    private static async Task AssertCommit(Form window, RichTextBox editor, string output, string keys, string name, Keys arrow,
+        string? shortcut = null)
     {
         if (editor.Text.Length != 0)
             throw new InvalidOperationException($"The editor was not empty before {name}: [{editor.Text}]");
@@ -287,6 +293,15 @@ internal static partial class Program
         await WaitFor(() => !CandidateWindowVisible(), $"{name} did not close the final candidate list.");
         Console.WriteLine($"{name}: {arrow} closed the visible prediction list, moved the caret once, and kept Chinese typing active.");
         editor.Clear();
+        if (shortcut is not null)
+        {
+            await TypeCode(window, editor, "yx");
+            await SendChord(window, editor, Keys.Space);
+            await WaitFor(() => editor.Text == shortcut, "The DPAPI-encrypted custom phrase was not the first installed candidate.");
+            await SendChord(window, editor, Keys.Escape);
+            editor.Clear();
+            Console.WriteLine("Verified the encrypted Windows shorthand with the installed input service.");
+        }
         foreach (bool keypad in new[] { false, true })
         {
             await TypeCode(window, editor, keys);
@@ -468,7 +483,16 @@ internal static partial class Program
         editor.Select(1, 0);
         await TypeCode(window, editor, "nihao");
         await WaitFor(CandidateWindowVisible, "No active spelling candidates for a mouse pick.");
-        await PredictionMenu(editor, null);
+        string blocked = await PredictionMenu(editor, "屏蔽此候选");
+        await SendChord(window, editor, Keys.Space);
+        await WaitFor(() => editor.Text != "甲乙" && editor.Text != "甲" + blocked + "乙",
+            "A typed candidate selected by right-click for blocking was still first.");
+        await SendChord(window, editor, Keys.Escape);
+        editor.Text = "甲乙";
+        editor.Select(1, 0);
+        await TypeCode(window, editor, "nihao");
+        await WaitFor(CandidateWindowVisible, "No active spelling candidates before undo.");
+        await PredictionMenu(editor, "撤销最近调整");
         ClickAt(FirstCandidate(editor), CandidateWindow());
         await WaitFor(() => editor.Text == committed && CandidateWindowVisible(),
             "Picking 你好 by mouse did not commit it and offer continuations.");
@@ -523,7 +547,7 @@ internal static partial class Program
             "The deleted weather suggestion returned on reopening the menu.");
         await SendChord(window, editor, Keys.Escape);
         editor.Clear();
-        Console.WriteLine("Verified the passive-only right-click menu, demotion, deletion and unchanged editor focus.");
+        Console.WriteLine("Verified right-click blocking and undo for typed candidates, passive demotion and deletion.");
         Console.WriteLine("Verified numbered prediction picks from both digit rows, unmatched and ordinary digits, and Ctrl+2.");
         Console.WriteLine("Verified that passive suggestions yield to mouse movement, Space, editor clicks and selection changes.");
     }
