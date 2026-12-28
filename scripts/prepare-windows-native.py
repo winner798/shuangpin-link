@@ -59,11 +59,12 @@ def add_passive_predictions(source, native):
     rime_api->clear_composition(session);''')
     replace(handler, '    if (ctx.menu.num_candidates) {\n      CandidateInfo cinfo;', '''    if (is_composing && ctx.menu.num_candidates && ctx.composition.length == 0) {
       messages.push_back("config.post_commit_prediction=1\\n");
-      if (LinkCanEditPredictions(session_id)) {
+    }
+    if (is_composing && ctx.menu.num_candidates && LinkCanEditPredictions(session_id) &&
+        (ctx.composition.length != 0 ? LinkCanEditSpelling(session_id) : rime_api->get_option(session_id, "prediction"))) {
         auto& revision = session_status.predictionRevision;
         if (++revision == 0) ++revision;
         messages.push_back("config.prediction_revision=" + std::to_string(revision) + "\\n");
-      }
     }
     if (ctx.menu.num_candidates) {
       CandidateInfo cinfo;''')
@@ -154,6 +155,7 @@ def add_passive_predictions(source, native):
   HWND _linkPredictionWindow = nullptr;
   HWND _linkPredictionWatcher = nullptr;
   HWND _linkPredictionPanel = nullptr;
+  HWND _linkEditPanel = nullptr;
   WORD _linkPredictionRevision = 0;
   int _linkRightPressed = -1;
   bool _linkMenuOpen = false;
@@ -188,7 +190,23 @@ def add_passive_predictions(source, native):
             '      _linkRightPressed = -1;\n      _linkPredictionRevision = config.prediction_revision;\n'
             '      _StartLinkPrediction(ec);\n'
             '    } else if (_status.composing && !_IsComposing()) {')
-    replace(edit, '    if (_IsComposing() && config.inline_preedit)', '    if (!config.post_commit_prediction && _IsComposing() && config.inline_preedit)')
+    replace(edit, '    if (_IsComposing() && config.inline_preedit)', '''    if (!config.post_commit_prediction) {
+      _linkPredictionRevision = config.prediction_revision;
+      _linkRightPressed = -1;
+      if (_linkPredictionRevision && _IsComposing() && !_linkEditPanel) {
+        HWND panel = _cand->PanelWindow();
+        if (panel && SetWindowSubclass(panel, _LinkPanelMessage, 1, reinterpret_cast<DWORD_PTR>(this)))
+          _linkEditPanel = panel;
+      }
+    }
+    if (!config.post_commit_prediction && _IsComposing() && config.inline_preedit)''')
+    replace(tsf / 'CandidateList.cpp', '#include "stdafx.h"', '#include "stdafx.h"\n#include <commctrl.h>')
+    replace(tsf / 'CandidateList.cpp', 'void WeaselTSF::_EndUI() {', '''void WeaselTSF::_EndUI() {
+  if (_linkEditPanel) {
+    RemoveWindowSubclass(_linkEditPanel, _LinkPanelMessage, 1);
+    _linkEditPanel = nullptr;
+  }''')
+    replace(tsf / 'Composition.cpp', '  _cand->EndUI();', '  _EndUI();')
     replace(tsf / 'TextEditSink.cpp', '      fSelectionChanged) {',
             '      fSelectionChanged) {\n    _CheckPredictionCaret(pContext, ecReadOnly);')
     replace(tsf / 'ThreadMgrEventSink.cpp', 'if (pDocMgrFocus != pDocMgrPrevFocus) _linkFocusedContext.Release();',
@@ -202,11 +220,11 @@ def add_passive_predictions(source, native):
 
 
 def add_prediction_menu(source, native):
-    # The only clients that receive a nonzero menu revision are TSFs displaying
-    # a passive prediction from a server with the encrypted local store unlocked.
+    # A revision binds a candidate edit to the active menu on both sides of IPC.
     ipc = source / 'include/WeaselIPC.h'
     replace(ipc, 'struct PipeMessage {', '''enum LinkPredictionAction {
-  LinkPinPrediction = 1, LinkPromotePrediction, LinkDemotePrediction, LinkDeletePrediction
+  LinkPinPrediction = 1, LinkPromotePrediction, LinkDemotePrediction, LinkDeletePrediction,
+  LinkUndoPrediction
 };
 
 struct PipeMessage {''')
@@ -549,6 +567,7 @@ fs::path WeaselUserDataPath() {
     rime_api->clear_composition(session);
     rime_api->set_option(session, "link_private", client_caps != 0);
     rime_api->set_option(session, "incognito_mode", client_caps != 0);
+    if (client_caps == 0) habit_vault::attach_shortcuts(rime_api, session);
     rime_api->set_option(session, "link_new_editor", !rime_api->get_option(session, "link_new_editor"));
   }''')
 
@@ -565,6 +584,14 @@ fs::path WeaselUserDataPath() {
         + ''.join(f'  {{L"{typo}", L"{spelling}"}},\n' for typo, spelling in entries) + '};\n',
         encoding='ascii')
     key_events = tsf / 'KeyEventSink.cpp'
+    replace(tsf / 'KeyEvent.cpp', '  // set keycode', '''  if (vkey >= '0' && vkey <= '9' &&
+      (result.mask & ibus::SHIFT_MASK) && (result.mask & ibus::CONTROL_MASK) &&
+      !(result.mask & ibus::ALT_MASK)) {
+    result.keycode = vkey;
+    return true;
+  }
+
+  // set keycode''')
     shutil.copyfile(native / 'InputContext.h', tsf / 'InputContext.h')
     replace(key_events, '#include "CandidateList.h"', '#include "CandidateList.h"\n#include "InputContext.h"')
     replace(tsf / 'WeaselTSF.h', '  weasel::Status _status;', '''  com_ptr<ITfContext> _linkFocusedContext;
