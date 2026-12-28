@@ -11,6 +11,11 @@ ime="$package/com.osfans.trime.ime.core.TrimeInputMethodService"
 preview='io.github.winner798.keyboardpreview'
 work=$(mktemp -d)
 emulator_pid=
+run_paired_clipboard() {
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Android image smoke' -addext 'subjectAltName=IP:10.0.2.2' \
+        -keyout "$work/key.pem" -out "$work/cert.pem" >/dev/null 2>&1
+    /usr/bin/python3 "$(dirname "$0")/smoke-android/image_relay.py" "$work" | tee "$output/android-paired-image.txt"
+}
 
 cleanup() {
     if [[ -n $emulator_pid ]]; then
@@ -36,6 +41,7 @@ cat > "$work/AndroidManifest.xml" <<'XML'
     </application>
     <instrumentation android:name=".HistorySmoke" android:targetPackage="io.github.winner798.keyboardpreview" />
     <instrumentation android:name=".PairedImageSmoke" android:targetPackage="io.github.winner798.shuangpinlink" />
+    <instrumentation android:name=".ShortcutSetup" android:targetPackage="io.github.winner798.shuangpinlink" />
 </manifest>
 XML
 cat > "$work/PreviewActivity.java" <<'JAVA'
@@ -115,6 +121,10 @@ adb exec-out screencap -p > "$output/android-keyboard.png"
 adb shell pidof "$package"
 # On a fresh install the keyboard can be visible while librime is still building its dictionary.
 timeout 180 bash -c 'until adb logcat -d -s rime.trime:I | grep -E "finished updating schemas: [1-9][0-9]* success, 0 failure" >/dev/null; do sleep 3; done'
+if [[ ${3:-} == --interop-only ]]; then
+    run_paired_clipboard
+    exit
+fi
 sleep 2
 adb exec-out screencap -p > "$output/android-keyboard.png"
 adb shell 'input tap 754 1937; input tap 807 1594; input tap 644 1766; input tap 861 1766'
@@ -168,6 +178,10 @@ grep -F 'text="你好"' "$output/android-editor-full-pinyin.xml" >/dev/null
 # a post-commit prediction. Keep the existing Chinese scheme selected for both keys.
 adb shell am instrument -w -e scenario arrows "$preview/.HistorySmoke" | tee "$output/android-arrow-navigation.txt"
 grep -F 'Passive predictions yielded to editor actions and explicit selection worked' "$output/android-arrow-navigation.txt" >/dev/null
+adb shell am instrument -w "$preview/.ShortcutSetup" | tee "$output/android-shortcut-setup.txt"
+grep -F 'Keystore-encrypted shortcut fixture ready' "$output/android-shortcut-setup.txt" >/dev/null
+adb shell am instrument -w -e scenario shortcuts "$preview/.HistorySmoke" | tee "$output/android-shortcuts.txt"
+grep -F 'Encrypted shorthand, typed blocking and undo verified' "$output/android-shortcuts.txt" >/dev/null
 
 # Enable the actual opt-in switch before exercising the on-screen English keys.
 adb shell am force-stop "$preview"
@@ -222,6 +236,4 @@ grep -F 'text="the "' "$output/android-editor-english.xml" >/dev/null
 adb shell am instrument -w "$preview/.HistorySmoke" | tee "$output/android-clipboard-history.txt"
 grep -F 'Clipboard preview, paste, deletion, marked clip and OTP insertion verified' "$output/android-clipboard-history.txt" >/dev/null
 
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Android image smoke' -addext 'subjectAltName=IP:10.0.2.2' \
-    -keyout "$work/key.pem" -out "$work/cert.pem" >/dev/null 2>&1
-/usr/bin/python3 "$(dirname "$0")/smoke-android/image_relay.py" "$work" | tee "$output/android-paired-image.txt"
+run_paired_clipboard

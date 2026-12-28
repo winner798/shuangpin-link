@@ -50,6 +50,33 @@ public class HistorySmoke extends Instrumentation {
             activity = startActivitySync(open);
             editor = activity.findViewById(android.R.id.content).findViewWithTag("sampleEditor");
             keyboard(true);
+            if ("shortcuts".equals(scenario)) {
+                final String shortcut = "ime-smoke@example.invalid";
+                composeSample("yx", shortcut);
+                touch(530, 2108, 35);
+                waitForEditor(shortcut);
+                Bundle phase = new Bundle();
+                phase.putString("shortcutPhase", "Encrypted shorthand selected");
+                sendStatus(1, phase);
+                // The instrumentation restart may restore either Chinese scheme.
+                // ni is the same complete syllable in both.
+                composeSample("ni", "你");
+                changeCandidate("你", "屏蔽此候选", "");
+                waitForBlockedCandidate();
+                phase.putString("shortcutPhase", "Typed candidate removed from the visible menu");
+                sendStatus(1, phase);
+                composeSample("ni", null);
+                waitForBlockedCandidate();
+                phase.putString("shortcutPhase", "Typed candidate remains blocked after retyping");
+                sendStatus(1, phase);
+                String other = find("尼") != null ? "尼" : "泥";
+                changeCandidate(other, "撤销最近调整", "");
+                awaitText("你");
+                composeSample("ni", "你");
+                result.putString("status", "Encrypted shorthand, typed blocking and undo verified");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if ("double-pinyin-order".equals(scenario)) {
                 composeSample("ah", "昂");
                 verifyUnnumberedCandidates("昂");
@@ -166,12 +193,13 @@ public class HistorySmoke extends Instrumentation {
                 case 'x': touch(324, 1937, 40); break;
                 case 'i': touch(807, 1594, 40); break;
                 case 'n': touch(754, 1937, 40); break;
+                case 'y': touch(590, 1594, 40); break;
                 case '\'': sendKeyDownUpSync(KeyEvent.KEYCODE_APOSTROPHE); break;
                 default: throw new IllegalArgumentException(spelling);
             }
             SystemClock.sleep(85);
         }
-        awaitText(first);
+        if (first != null) awaitText(first);
     }
 
     private void verifyFullPinyinSingleSyllable() {
@@ -240,7 +268,7 @@ public class HistorySmoke extends Instrumentation {
 
     private void verifyLearnedContinuation() {
         // Use real keycaps and select each word independently, as in ordinary typing.
-        for (int pass = 0; pass < 3; pass++) {
+        for (int pass = 0; pass < 4; pass++) {
             runOnMainSync(() -> {
                 editor.setText("");
                 activity.getSystemService(InputMethodManager.class).restartInput(editor);
@@ -248,7 +276,7 @@ public class HistorySmoke extends Instrumentation {
             keyboard(true);
             selectWord("mingtian", "明天");
             waitForEditor("明天");
-            if (pass < 2) {
+            if (pass < 3) {
                 selectWord("xiawu", "下午");
                 selectWord("kaihui", "开会");
             } else {
@@ -278,7 +306,7 @@ public class HistorySmoke extends Instrumentation {
         awaitPredictionOrder("你", "大家", "提醒");
         changePrediction("提醒", "置顶");
         awaitPredictionOrder("提醒", "你", "大家");
-        changePrediction("大家", "删除此联想");
+        changePrediction("大家", "屏蔽此候选");
         awaitPredictionOrder("提醒", "你");
         openThanksPredictions();
         awaitPredictionOrder("提醒", "你");
@@ -290,7 +318,7 @@ public class HistorySmoke extends Instrumentation {
         long end = SystemClock.uptimeMillis() + 5000;
         retry: do {
             SystemClock.sleep(100);
-            if (findMenuItem("删除此联想") != null || (words.length == 2 && find("大家") != null)) continue;
+            if (findMenuItem("屏蔽此候选") != null || (words.length == 2 && find("大家") != null)) continue;
             int last = -1;
             for (String word : words) {
                 AccessibilityNodeInfo item = find(word);
@@ -307,6 +335,21 @@ public class HistorySmoke extends Instrumentation {
     }
 
     private void changePrediction(String word, String action) {
+        changeCandidate(word, action, "谢谢");
+    }
+
+    private void waitForBlockedCandidate() {
+        long end = SystemClock.uptimeMillis() + 6000;
+        do {
+            AccessibilityNodeInfo blocked = find("你");
+            if ((blocked == null || !"你".contentEquals(blocked.getText())) &&
+                (find("尼") != null || find("泥") != null)) return;
+            SystemClock.sleep(100);
+        } while (SystemClock.uptimeMillis() < end);
+        throw new AssertionError("The typed candidate still appears after blocking");
+    }
+
+    private void changeCandidate(String word, String action, String committed) {
         Rect bounds = new Rect();
         awaitText(word).getBoundsInScreen(bounds);
         touch(bounds.centerX(), bounds.centerY(), 750);
@@ -314,7 +357,7 @@ public class HistorySmoke extends Instrumentation {
         do {
             AccessibilityNodeInfo item = findMenuItem(action);
             if (item != null && item.isEnabled()) {
-                waitForEditor("谢谢");
+                waitForEditor(committed);
                 tap(item);
                 return;
             }
@@ -349,9 +392,13 @@ public class HistorySmoke extends Instrumentation {
         touch(75, 1937, 40);   // Begin another identifier.
         touch(537, 1937, 40);
         touch(90, 2108, 40);   // 123
+        SystemClock.sleep(350);
         touch(165, 1594, 40);  // 2
+        SystemClock.sleep(200);
         touch(90, 2108, 40);   // ABC
+        SystemClock.sleep(350);
         touch(90, 2108, 40);   // Reopen 123 while V2 is still being edited.
+        SystemClock.sleep(350);
         touch(270, 1594, 40);  // 3
         touch(530, 2108, 40);  // Confirm the whole identifier without a trailing space.
         waitForEditor("V2V23");
@@ -360,18 +407,22 @@ public class HistorySmoke extends Instrumentation {
         touch(830, 2108, 40);  // Standalone period uses the keypad's restored ASCII mode.
         waitForEditor("V2V231.");
         touch(90, 2108, 40);   // ABC
+        SystemClock.sleep(350);
         touch(754, 1937, 40);  // n
         touch(807, 1594, 40);  // i
         touch(90, 2108, 40);   // An ordinary Chinese composition still commits on switching.
+        SystemClock.sleep(350);
         touch(165, 1594, 40);
         waitForEditor("V2V231.你2");
         touch(90, 2108, 40);   // ABC
+        SystemClock.sleep(350);
         touch(75, 1937, 750);  // Hold Shift to lock uppercase across multiple letters.
         touch(430, 1937, 40);  // C
         touch(1020, 1594, 40); // P
         touch(700, 1594, 40);  // U
         touch(75, 1937, 40);   // Release caps lock.
         touch(90, 2108, 40);   // 123
+        SystemClock.sleep(350);
         touch(57, 1594, 40);
         touch(165, 1594, 40);
         touch(530, 2108, 40);
